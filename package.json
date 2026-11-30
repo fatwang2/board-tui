@@ -1,6 +1,6 @@
 {
   "name": "board-tui",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Terminal UI for Vercel Board — works in any terminal, with optional Rex integration",
   "type": "module",
   "license": "MIT",
