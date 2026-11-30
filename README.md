@@ -20,8 +20,9 @@ A zero-dependency terminal UI for [Vercel Board](https://vercel.com/docs/board) 
    ```
 2. Install `board-tui`:
    ```sh
-   npm install -g git+https://github.com/fatwang2/board-tui.git
+   npm install -g board-tui
    ```
+   (Or run it without installing via `npx board-tui`.)
 3. Run it in any terminal:
    ```sh
    board-tui
