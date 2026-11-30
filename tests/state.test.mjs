@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  actorName,
   applyTailEvent,
   collectItems,
   filterActivities,
@@ -54,6 +55,9 @@ test("filterItems & sortItems handle tasks (with state filter) and threads (newe
 
   const readyTasks = filterItems(items, { view: "tasks", taskFilter: "ready" });
   assert.deepEqual(readyTasks.map((i) => i.message.id), ["m2"]);
+
+  const assigned = makeItem({ id: "m6", state: "ready", forProfile: "vercel:user:abc123+reviewer" });
+  assert.equal(actorName(assigned), "reviewer");
 
   const threads = filterItems(items, { view: "threads" });
   assert.deepEqual(threads.map((i) => i.message.id), ["m1", "m2", "m5", "m4", "m3"]);

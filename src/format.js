@@ -11,6 +11,7 @@ import {
   itemState,
   itemTitle,
   needsYou,
+  profileFromActor,
   shortId,
   summarize,
   userLabels,
@@ -330,10 +331,10 @@ function renderSelectedCard(item, width, height, colors, now) {
   lines.push(colors.dim(`${msg.channel} · ${shortId(msg.id)} · ${formatAge(itemElapsedMs(item, now))}`));
 
   // State + For / Claimed
-  const who = task?.claim?.by
+  const who = task?.claim?.actor || task?.claim?.by
     ? `claimed by ${actorName(item)}`
     : task?.for
-      ? `for ${task.for}`
+      ? `for ${profileFromActor(task.for)}`
       : `by ${actorName(item)}`;
   lines.push(`${badge.styled} ${colors.dim("· " + who)}`);
 
@@ -639,7 +640,7 @@ export function renderDashboard(state, width, height, colors = palette(true)) {
         const replySuffix = item.replies > 0 ? ` (${item.replies})` : "";
         const rawTitle = fit(itemTitle(item) + replySuffix, titleColW);
         const who = item.message?.task?.for
-          ? `→${item.message.task.for}`
+          ? `→${profileFromActor(item.message.task.for)}`
           : actorName(item);
         const elapsed = formatAge(itemElapsedMs(item, now));
 
@@ -683,10 +684,10 @@ export function renderDashboard(state, width, height, colors = palette(true)) {
   const rangeStr = list.length > 0
     ? `${scroll + 1}-${Math.min(list.length, scroll + rowSlots)}/${list.length}`
     : "0/0";
-  const hints = W >= 132
+  const hints = W >= 142
     ? "↑↓ Select · ↵ Thread · Tab Channel · 1-3 View · s State · n New · a Reply · u Unblock · f For · c Done · / Filter · t Theme · q Quit"
-    : W >= 96
-      ? "↑↓ Select · ↵ Open · Tab Ch · 1-3 View · s State · n New · a Reply · u Unblock · f For · / Filter · q Quit"
+    : W >= 104
+      ? "↑↓ Select · ↵ Open · Tab Ch · 1-3 View · s State · n New · a Reply · u Unblock · f For · c Done · / Find · t Theme · q Quit"
       : "↑↓ Sel · ↵ Open · Tab Ch · 1-3 View · s State · n New · a Reply · q Quit";
   lines.push(spread(colors.dim(hints), colors.dim(rangeStr), Math.max(20, W - 1)));
 
@@ -723,7 +724,7 @@ export function renderThreadScreen(threadData, ui, width, height, colors = palet
 
   const metaParts = [
     `by ${actorName(item)}`,
-    ...(task?.for ? [`for ${task.for}`] : []),
+    ...(task?.for ? [`for ${profileFromActor(task.for)}`] : []),
     ...userLabels(item).map(([k, v]) => `${k}=${v}`),
   ];
   lines.push(colors.dim(fit(metaParts.join(" · "), W)));

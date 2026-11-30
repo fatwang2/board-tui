@@ -62,7 +62,7 @@ export function actorName(item) {
     return profileFromActor(claimActor);
   }
   if (task?.for) {
-    return task.for;
+    return profileFromActor(task.for);
   }
   if (msg?.by?.profile) return msg.by.profile;
   if (msg?.author?.name) return msg.author.name;

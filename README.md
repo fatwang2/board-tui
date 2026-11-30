@@ -2,6 +2,8 @@
 
 A zero-dependency terminal UI for [Vercel Board](https://vercel.com/docs/board) — works in any terminal (Ghostty, iTerm2, tmux, SSH, macOS Terminal) with optional native [Rex](https://www.superlogical.com/rex) integration.
 
+![board-tui running against a live Vercel Board](preview.png)
+
 ## Features
 
 - **Three core views aligned with Vercel Board**: `Activity` (live cross-channel event stream), `Tasks` (with quick `All / Open / Needs you / Ready` filtering), and `Threads` (channel discussions sorted by latest activity).
