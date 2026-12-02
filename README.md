@@ -87,6 +87,10 @@ npm install -g .
 
 When running from a local source checkout (outside `node_modules`), `board-tui` watches `src/` and `bin/` and hot-reloads in place while preserving your active channel, view, and theme. Pass `--no-watch` to disable.
 
+### Releasing
+
+Bump `version` in `package.json` and push to `main` (e.g. `npm version patch && git push`). The [Release workflow](.github/workflows/release.yml) runs the tests, tags `v<version>`, creates the GitHub Release with notes from the commits since the last tag, and publishes to npm through Trusted Publishing. Each step skips what already exists, so re-running it (Actions → Release → Run workflow) finishes a release that stopped halfway.
+
 ## License
 
 [MIT](LICENSE)
