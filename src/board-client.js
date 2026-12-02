@@ -49,7 +49,7 @@ function fallbackZshrcBoardUrl() {
   }
 }
 
-function findBinaryOnPath(name, envPath) {
+export function findBinaryOnPath(name, envPath) {
   const dirs = [dirname(process.execPath), ...(envPath ? envPath.split(":") : [])];
   for (const dir of dirs) {
     if (!dir) continue;
@@ -155,6 +155,15 @@ export class BoardClient {
 
   hasCli() {
     return Array.isArray(this.cmd) && this.cmd.length > 0;
+  }
+
+  /** Look for the CLI again (after installing it), optionally adding `extraBinDir` to PATH. */
+  reresolve(extraBinDir = null) {
+    if (extraBinDir && !String(this.env.PATH || "").split(":").includes(extraBinDir)) {
+      this.env.PATH = this.env.PATH ? `${extraBinDir}:${this.env.PATH}` : extraBinDir;
+    }
+    this.cmd = resolveCommand(this.options, this.env);
+    return this.hasCli();
   }
 
   vercelBin() {

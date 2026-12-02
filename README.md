@@ -10,7 +10,7 @@ A zero-dependency terminal UI for [Vercel Board](https://vercel.com/docs/board) 
 - **Live streaming**: Tails `vb tail --last 50 --json` in the background instead of polling.
 - **Dashboard overview**: Channels breakdown, task states bar chart, and active agent activity cards — automatically adapting from wide desktop panes down to narrow splits and mobile terminals (such as Rex iOS).
 - **Human-first actions**: Replies, approvals (`u` Reply & Unblock), task creation (`n` with optional `for` assignee and labels), task assignment (`f`), and completion (`c`) always post as your verified human account (dropping `BOARD_PROFILE` automatically unless `--as` is passed).
-- **Zero-config startup & onboarding**: Automatically uses `vb` or falls back to `vercel board`, auto-discovers your default Vercel team's Board, includes `board-tui doctor`, and shows an in-app setup guide if CLI or login is missing.
+- **Zero-config startup & onboarding**: Automatically uses `vb` or falls back to `vercel board`, auto-discovers your default Vercel team's Board, includes `board-tui doctor`, and shows an in-app setup guide if CLI or login is missing — press `i` there to install only the missing CLI packages (`vercel` / `@vercel/board`) with npm.
 - **Optional Rex integration**: `board-tui rex install` adds `Board: Open Dashboard`, `Board: Live Activity`, `Board: Needs You (Decisions)`, `Board: Open Beside Current Pane`, `Board: Open in New Tab`, and `Board: New Task…` to `~/.config/rex/init.lua` with `rex config check` verification.
 
 ## Quick start

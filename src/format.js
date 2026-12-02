@@ -854,17 +854,33 @@ export function renderSetupScreen(setup, width, height, colors = palette(true)) 
 
   if (setup.kind === "missing_cli") {
     title = "Install Vercel CLI / Board";
+    const packages = setup.packages?.length ? setup.packages : ["vercel", "@vercel/board"];
+    const command = `npm install -g ${packages.join(" ")}`;
+    const failed = setup.install?.status === "failed";
     steps = [
       colors.bold("board-tui needs `vb` (@vercel/board) or `vercel` CLI on PATH."),
       "",
-      colors.dim("1. Install the CLI:"),
-      `   ${colors.brand("npm install -g vercel @vercel/board")}`,
-      "",
-      colors.dim("2. Log in to your Vercel account:"),
-      `   ${colors.brand("vercel login")}`,
-      "",
-      colors.dim("3. Press r here to retry (or run `board-tui doctor`)."),
     ];
+    if (failed) {
+      steps.push(
+        colors.down(`Install failed (${setup.install.reason}).`),
+        ...wrap(setup.install.hint || "", inner).map((line) => colors.dim(line)),
+        "",
+        colors.dim("Run it yourself, then press r:"),
+        `   ${colors.brand(command)}`,
+        "",
+        colors.dim("Or press i to try again."),
+      );
+    } else {
+      steps.push(
+        colors.dim("Press i to install it now, which runs:"),
+        `   ${colors.brand(command)}`,
+        "",
+        colors.dim("Or run it yourself and press r to retry."),
+        colors.dim("Then log in with `vercel login` (board-tui will offer it next)."),
+      );
+    }
+    footer = "i Install · r Retry · q Quit";
   } else if (setup.kind === "not_logged_in") {
     title = "Log in to Vercel";
     steps = [

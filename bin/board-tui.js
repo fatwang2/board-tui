@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BoardClient, boardConfigPath, saveConfig } from "../src/board-client.js";
+import { manualInstallCommand, missingPackages } from "../src/cli-setup.js";
 import { installRex, uninstallRex } from "../src/install.js";
 import {
   RELOAD_EXIT_CODE,
@@ -81,7 +82,7 @@ async function runDoctor(opts) {
     console.log(`status   not ready (${ready.kind})`);
     console.log(`detail   ${ready.message}`);
     if (ready.kind === "missing_cli") {
-      console.log("\nNext:\n  npm install -g vercel @vercel/board\n  vercel login");
+      console.log(`\nNext:\n  ${manualInstallCommand(missingPackages(client.env))}\n  vercel login\n\n(or run \`board-tui\` and press i to install it)`);
     } else if (ready.kind === "not_logged_in") {
       console.log("\nNext:\n  vercel login");
     } else if (ready.kind === "no_board") {

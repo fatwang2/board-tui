@@ -1,7 +1,8 @@
 // Terminal runtime for board-tui: alt screen, input/mouse parsing, live tail,
 // inline thread viewer, composer modals, and optional Rex floating layer.
 import { spawnSync } from "node:child_process";
-import { BoardClient } from "./board-client.js";
+import { BoardClient, findBinaryOnPath } from "./board-client.js";
+import { classifyInstallFailure, manualInstallCommand, missingPackages, npmGlobalBin, runInstall } from "./cli-setup.js";
 import { RELOAD_EXIT_CODE, writeHandoff } from "./reload.js";
 import {
   cells,
@@ -302,6 +303,8 @@ export async function runDashboard(options = {}) {
     term.draw(lines);
   }
 
+  let installing = false;
+
   async function refresh(silent = false) {
     if (!silent) {
       state.loading = true;
@@ -321,10 +324,46 @@ export async function runDashboard(options = {}) {
       state.loading = false;
       if (err.setupKind && err.setupKind !== "error") {
         state.setup = { kind: err.setupKind, message: err.message };
+        if (err.setupKind === "missing_cli") state.setup.packages = missingPackages(client.env);
       } else {
         setNotice(err.message || "Failed to load board", true);
       }
     }
+    draw();
+  }
+
+  /** Install the missing Board CLI packages with npm, in the foreground, then reconnect. */
+  async function installCli() {
+    if (installing) return;
+    const packages = missingPackages(client.env);
+    if (packages.length === 0 || client.reresolve()) {
+      state.setup = null;
+      refresh(false);
+      return;
+    }
+    const npm = findBinaryOnPath("npm", client.env.PATH);
+    if (!npm) {
+      state.setup = { kind: "missing_cli", packages, install: { status: "failed", ...classifyInstallFailure({ error: { code: "ENOENT" } }) } };
+      draw();
+      return;
+    }
+    installing = true;
+    term.stop();
+    process.stdout.write(`\nInstalling the Board CLI: ${manualInstallCommand(packages)}\n\n`);
+    const result = await runInstall({ npm, packages, env: client.env });
+    let found = result.ok && client.reresolve();
+    if (result.ok && !found) found = client.reresolve(npmGlobalBin(npm, client.env));
+    installing = false;
+    term.start();
+    if (found) {
+      state.setup = null;
+      refresh(false);
+      return;
+    }
+    const failure = result.ok
+      ? { reason: "not_on_path", hint: "Installed, but npm's global bin folder isn't on PATH. Add it to PATH, then press r." }
+      : classifyInstallFailure(result);
+    state.setup = { kind: "missing_cli", packages, install: { status: "failed", ...failure } };
     draw();
   }
 
@@ -762,6 +801,10 @@ export async function runDashboard(options = {}) {
       }
       if (key.name === "text" && key.text === "R") {
         requestReload();
+        return;
+      }
+      if (key.name === "text" && key.text === "i" && state.setup.kind === "missing_cli") {
+        installCli();
         return;
       }
       if (key.name === "text" && key.text === "l" && state.setup.kind === "not_logged_in") {
