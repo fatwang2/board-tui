@@ -842,6 +842,23 @@ export function renderModalOverlay(baseLines, modal, width, height, colors = pal
 // ---------------------------------------------------------------------------
 // First-run / Setup guidance screen
 
+/**
+ * Whether the setup screen should offer `vercel login`: when the CLI's own guidance names it, or, with
+ * no guidance at all (older CLIs, plain-text errors), when nothing points elsewhere.
+ */
+export function offersVercelLogin(setup) {
+  if (setup?.vercelLogin) return true;
+  return !setup?.hint && !(setup?.next || []).length;
+}
+
+/** The CLI's hint and next steps for a setup screen, wrapped to `width`. */
+function cliGuidance(setup, width, colors) {
+  const out = [];
+  if (setup?.hint) out.push(...wrap(setup.hint, width).map((line) => colors.dim(line)));
+  for (const step of setup?.next || []) out.push(...wrap(`→ ${step}`, width).map((line) => colors.brand(line)));
+  return out;
+}
+
 export function renderSetupScreen(setup, width, height, colors = palette(true)) {
   const W = Math.max(40, width);
   const H = Math.max(14, height);
@@ -881,6 +898,10 @@ export function renderSetupScreen(setup, width, height, colors = palette(true)) 
       );
     }
     footer = "i Install · r Retry · q Quit";
+  } else if (setup.kind === "not_logged_in" && !offersVercelLogin(setup)) {
+    // A board that doesn't take a Vercel login (a self-hosted one): say what the CLI says.
+    title = "Board didn't accept your credentials";
+    steps = [colors.bold(setup.message || "The board didn't accept your credentials."), "", ...cliGuidance(setup, inner, colors)];
   } else if (setup.kind === "not_logged_in") {
     title = "Log in to Vercel";
     steps = [
@@ -906,9 +927,11 @@ export function renderSetupScreen(setup, width, height, colors = palette(true)) 
     ];
   } else {
     title = "Could not connect to Board";
+    const guidance = cliGuidance(setup, inner, colors);
     steps = [
       colors.down(fit(setup.message || "Unknown error", inner)),
       "",
+      ...(guidance.length ? [...guidance, ""] : []),
       colors.dim("Run `board-tui doctor` to inspect CLI, login, and board status."),
     ];
   }

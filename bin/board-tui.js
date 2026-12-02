@@ -81,9 +81,16 @@ async function runDoctor(opts) {
   if (!ready.ok) {
     console.log(`status   not ready (${ready.kind})`);
     console.log(`detail   ${ready.message}`);
+    if (ready.hint) console.log(`hint     ${ready.hint}`);
+    if (ready.next?.length) {
+      console.log("\nNext (from the Board CLI):");
+      for (const step of ready.next) console.log(`  ${step}`);
+      process.exitCode = 1;
+      return;
+    }
     if (ready.kind === "missing_cli") {
       console.log(`\nNext:\n  ${manualInstallCommand(missingPackages(client.env))}\n  vercel login\n\n(or run \`board-tui\` and press i to install it)`);
-    } else if (ready.kind === "not_logged_in") {
+    } else if (ready.kind === "not_logged_in" && !ready.hint) {
       console.log("\nNext:\n  vercel login");
     } else if (ready.kind === "no_board") {
       console.log("\nNext:\n  board-tui --scope <team-slug>\n  # or link a Vercel project with `vercel link`");
@@ -94,6 +101,7 @@ async function runDoctor(opts) {
   console.log(`status   ready`);
   console.log(`user     ${ready.whoami?.handle || ready.whoami?.name || "authenticated"}`);
   console.log(`board    ${ready.whoami?.board || client.env.BOARD_URL || "(default)"}`);
+  if (ready.whoami?.source) console.log(`via      ${ready.whoami.source}`);
   if (opts.save && (ready.whoami?.board || client.env.BOARD_URL)) {
     const url = ready.whoami?.board || client.env.BOARD_URL;
     saveConfig({ url });

@@ -31,6 +31,23 @@ A zero-dependency terminal UI for [Vercel Board](https://vercel.com/docs/board) 
    ```
    Run `board-tui doctor` anytime to verify CLI, login, and Board connectivity (or `board-tui doctor --save` to persist the discovered `BOARD_URL` to `~/.config/board-tui/config.json`).
 
+### Connect to a self-hosted Board
+
+Vercel Board can also run on a backend you deploy yourself (`@vercel/board` 0.57.0 or later). board-tui is only a client, so deploy the Board first by following Vercel's guides, then point board-tui at it:
+
+- [Postgres backend](https://github.com/vercel/board/blob/main/packages/board/docs/01-board/12-postgres.md): a Board on your own Postgres database
+- [Share a board on a tailnet](https://github.com/vercel/board/blob/main/packages/board/docs/03-guides/08-tailnet.md): `vb serve --tailscale`, with people signed in by their Tailscale login
+- [Announcement](https://vercel.com/changelog/bring-your-own-backend-for-vercel-board)
+
+```sh
+board-tui --url https://your-app.example.com/api/board
+# or
+export BOARD_URL=https://your-app.example.com/api/board
+board-tui
+```
+
+Credentials are handled by the Board CLI exactly as for `vb` itself: your `vercel login`, a `BOARD_TOKEN`, a `vb serve` token, or your Tailscale login, depending on how the Board was deployed. If the Board refuses them, board-tui shows the CLI's own explanation and next steps. Run `board-tui doctor --url <BOARD_URL>` to see which Board you're connected to and where the credentials came from (`board-tui doctor --save` remembers the URL).
+
 ### Optional: Rex integration
 
 ```sh
@@ -53,7 +70,7 @@ Then press **Cmd+Shift+P** in Rex and search **Board**. Remove anytime with `boa
 | `a` | Reply to selected or open thread |
 | `u` | Reply & unblock a blocked task (`decisions` approval) |
 | `f` | Assign task `for` an agent profile (blank returns to open pool) |
-| `c` | Mark task completed |
+| `c` | Mark task completed (claims it for you first if no one holds it) |
 | `/` / `Esc` | Filter by keyword / clear filter or go back |
 | `t` | Toggle Dark / Light mode |
 | `r` / `R` | Refresh board data / Reload `board-tui` in place |

@@ -6,6 +6,7 @@ import { classifyInstallFailure, manualInstallCommand, missingPackages, npmGloba
 import { RELOAD_EXIT_CODE, writeHandoff } from "./reload.js";
 import {
   cells,
+  offersVercelLogin,
   palette,
   renderDashboard,
   renderModalOverlay,
@@ -323,7 +324,8 @@ export async function runDashboard(options = {}) {
     } catch (err) {
       state.loading = false;
       if (err.setupKind && err.setupKind !== "error") {
-        state.setup = { kind: err.setupKind, message: err.message };
+        const { ok: _ok, ...setup } = err.setup || { kind: err.setupKind, message: err.message };
+        state.setup = setup;
         if (err.setupKind === "missing_cli") state.setup.packages = missingPackages(client.env);
       } else {
         setNotice(err.message || "Failed to load board", true);
@@ -658,7 +660,7 @@ export async function runDashboard(options = {}) {
         if (state.mode === "thread") await openThread(targetId);
         else await refresh(true);
       } catch (err) {
-        setNotice(err.message, true);
+        setNotice(err.hint ? `${err.message} ${err.hint}` : err.message, true);
         draw();
       }
     }
@@ -807,7 +809,7 @@ export async function runDashboard(options = {}) {
         installCli();
         return;
       }
-      if (key.name === "text" && key.text === "l" && state.setup.kind === "not_logged_in") {
+      if (key.name === "text" && key.text === "l" && state.setup.kind === "not_logged_in" && offersVercelLogin(state.setup)) {
         const vercel = client.vercelBin();
         if (vercel) {
           term.stop();

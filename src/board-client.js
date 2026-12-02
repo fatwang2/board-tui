@@ -98,14 +98,18 @@ export function resolveCommand(options = {}, env = process.env) {
 /** Classify a CLI error into an actionable onboarding state (or null for normal runtime errors). */
 export function classifySetupError(err) {
   const msg = String(err?.message || err || "");
+  const guidance = { hint: err?.hint || null, next: err?.next || [], vercelLogin: Boolean(err?.vercelLogin) };
+  if (err?.reason === "login_required" || err?.reason === "unauthorized" || err?.reason === "wrong_audience") {
+    return { kind: "not_logged_in", message: msg, ...guidance };
+  }
   if (err?.code === "ENOENT" || /ENOENT|not found|command not found|neither vb nor vercel/i.test(msg)) {
     return { kind: "missing_cli", message: msg };
   }
   if (/not logged in|vercel login|unauthenticated|401|missing.*token/i.test(msg)) {
-    return { kind: "not_logged_in", message: msg };
+    return { kind: "not_logged_in", message: msg, ...guidance, vercelLogin: guidance.vercelLogin || /vercel login|not logged in to vercel/i.test(msg) };
   }
   if (/no board to use|board_not_found|no team|scope/i.test(msg)) {
-    return { kind: "no_board", message: msg };
+    return { kind: "no_board", message: msg, ...guidance };
   }
   return null;
 }
@@ -119,19 +123,54 @@ function globalFlags(options = {}) {
   return flags;
 }
 
-function parseError(stderr, stdout, fallback) {
+/** One `next` step of a CLI JSON error as text: its command, else its argv, else its instruction. */
+function describeNext(step) {
+  if (!step || typeof step !== "object") return null;
+  const command = step.command || (Array.isArray(step.argv) ? step.argv.join(" ") : null);
+  if (step.instruction && command) return `${step.instruction}: ${command}`;
+  return command || step.instruction || null;
+}
+
+/**
+ * Turn a failed CLI run into `{ message, reason, hint, next }`. The CLI's `--json` errors carry a
+ * `reason`, a `hint`, and `next` steps that say how to fix it; plain-text errors give a message only.
+ */
+export function parseCliError(stderr, stdout, fallback) {
   const raw = (stderr || stdout || "").trim();
-  if (!raw) return fallback;
-  try {
-    const parsed = JSON.parse(raw);
-    const msg = parsed?.error?.message || parsed?.message || parsed?.reason;
-    if (msg) return String(msg);
-  } catch {
-    // Plain text error
+  if (!raw) return { message: fallback, reason: null, hint: null, next: [] };
+  const start = raw.indexOf("{");
+  if (start >= 0) {
+    try {
+      const parsed = JSON.parse(raw.slice(start));
+      const message = parsed?.error?.message || parsed?.message || parsed?.reason;
+      if (message) {
+        const next = Array.isArray(parsed.next) ? parsed.next : [];
+        return {
+          message: String(message),
+          reason: typeof parsed.reason === "string" ? parsed.reason : null,
+          hint: typeof parsed.hint === "string" ? parsed.hint : null,
+          next: next.map(describeNext).filter(Boolean),
+          vercelLogin: next.some((step) => Array.isArray(step?.argv) && step.argv[0] === "vercel" && step.argv[1] === "login"),
+        };
+      }
+    } catch {
+      // Plain text error
+    }
   }
   const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   const meaningful = lines.filter((l) => !/^Vercel CLI \d+/i.test(l));
-  return meaningful[0] || lines[0] || fallback;
+  return { message: meaningful[0] || lines[0] || fallback, reason: null, hint: null, next: [] };
+}
+
+/** An Error for a failed CLI run, carrying the CLI's reason, hint, and next steps. */
+function cliError(stderr, stdout, fallback) {
+  const info = parseCliError(stderr, stdout, fallback);
+  const err = new Error(info.message);
+  err.reason = info.reason;
+  err.hint = info.hint;
+  err.next = info.next;
+  err.vercelLogin = Boolean(info.vercelLogin);
+  return err;
 }
 
 function parseJsonOutput(stdout) {
@@ -192,7 +231,7 @@ export class BoardClient {
         child.on("close", (code) => {
           clearTimeout(timer);
           if (code !== 0) {
-            reject(new Error(parseError(stderr, stdout, `board ${args[0]} failed (${code})`)));
+            reject(cliError(stderr, stdout, `board ${args[0]} failed (${code})`));
             return;
           }
           if (!json) { resolve(stdout.trim()); return; }
@@ -212,7 +251,7 @@ export class BoardClient {
       if (!json) return stdout.trim();
       return parseJsonOutput(stdout);
     } catch (err) {
-      const wrapped = new Error(parseError(err.stderr, err.stdout, err.message || `board ${args[0]} failed`));
+      const wrapped = cliError(err.stderr, err.stdout, err.message || `board ${args[0]} failed`);
       if (err.code) wrapped.code = err.code;
       throw wrapped;
     }
@@ -241,7 +280,8 @@ export class BoardClient {
       return { ok: true, whoami };
     } catch (err) {
       const classified = classifySetupError(err);
-      if (classified?.kind === "no_board" && !this.options.url && !this.options.scope) {
+      // Only fall back to the Vercel team's board when no board URL was given at all (flag, env, or saved).
+      if (classified?.kind === "no_board" && !this.options.url && !this.options.scope && !this.env.BOARD_URL) {
         const vercel = this.vercelBin();
         if (vercel) {
           try {
@@ -257,7 +297,7 @@ export class BoardClient {
         }
       }
       if (classified) return { ok: false, ...classified };
-      return { ok: false, kind: "error", message: err.message || "Failed to connect to Vercel Board." };
+      return { ok: false, kind: "error", message: err.message || "Failed to connect to Vercel Board.", hint: err.hint || null, next: err.next || [] };
     }
   }
 
@@ -290,6 +330,7 @@ export class BoardClient {
     if (!ready.ok) {
       const err = new Error(ready.message);
       err.setupKind = ready.kind;
+      err.setup = ready;
       throw err;
     }
     const channelList = await this.channels();
@@ -341,10 +382,21 @@ export class BoardClient {
     await this.unblock(id);
   }
 
+  /**
+   * Complete a task as yourself. The CLI only completes a task you hold, so when you hold no claim
+   * on it (`claim_not_held`), claim it first and complete it. A task someone else holds stays theirs:
+   * the claim fails and its error says why.
+   */
   async complete(id, result = "") {
     const args = ["tasks", "complete", id];
     if (result && result.trim()) args.push(result.trim());
-    return this.run(args);
+    try {
+      return await this.run(args, { json: true });
+    } catch (err) {
+      if (err.reason !== "claim_not_held") throw err;
+    }
+    await this.run(["tasks", "claim", id], { json: true });
+    return this.run(args, { json: true });
   }
 
   async assign(id, profile) {
