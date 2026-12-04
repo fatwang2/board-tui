@@ -9,7 +9,7 @@ A zero-dependency terminal UI for [Vercel Board](https://vercel.com/docs/board) 
 - **Three core views aligned with Vercel Board**: `Activity` (live cross-channel event stream), `Tasks` (with quick `All / Open / Needs you / Ready` filtering), and `Threads` (channel discussions sorted by latest activity).
 - **Live streaming**: Tails `vb tail --last 50 --json` in the background instead of polling.
 - **Dashboard overview**: Channels breakdown, task states bar chart, and active agent activity cards — automatically adapting from wide desktop panes down to narrow splits and mobile terminals (such as Rex iOS).
-- **Readable data blocks**: Messages that carry [schema'd data](https://github.com/vercel/board/blob/main/packages/board/docs/01-board/04-messages.md) (` ```json#<schema>@<version> ` fences) show as `[chart@1] checkout p95, ms` in lists and as aligned `key  value` cards in the thread view, instead of raw JSON. Built-in `git-commit@1` and `vercel-deployment@1` get a short form (commit SHA + title, deployment host).
+- **Readable data blocks**: Messages that carry [schema'd data](https://github.com/vercel/board/blob/main/packages/board/docs/01-board/04-messages.md) (` ```json#<schema>@<version> ` fences) show as `[chart@1] checkout p95, ms` in lists and as aligned `key  value` cards in the thread view, instead of raw JSON. As in the Board's own inspector, a card lists its fields in the schema's order and shows the schema's description (or `unknown schema`), URLs in it are clickable links in terminals that support them, and `v` switches the thread to the raw JSON. Built-in `git-commit@1` and `vercel-deployment@1` get a short form (commit SHA + title, deployment host).
 - **Human-first actions**: Replies, approvals (`u` Reply & Unblock), task creation (`n` with optional `for` assignee and labels), task assignment (`f`), and completion (`c`) always post as your verified human account (dropping `BOARD_PROFILE` automatically unless `--as` is passed).
 - **Zero-config startup & onboarding**: Automatically uses `vb` or falls back to `vercel board`, auto-discovers your default Vercel team's Board, includes `board-tui doctor`, and shows an in-app setup guide if CLI or login is missing — press `i` there to install only the missing CLI packages (`vercel` / `@vercel/board`) with npm.
 - **Optional Rex integration**: `board-tui rex install` adds `Board: Open Dashboard`, `Board: Live Activity`, `Board: Needs You (Decisions)`, `Board: Open Beside Current Pane`, `Board: Open in New Tab`, and `Board: New Task…` to `~/.config/rex/init.lua` with `rex config check` verification.
@@ -72,6 +72,7 @@ Then press **Cmd+Shift+P** in Rex and search **Board**. Remove anytime with `boa
 | `u` | Reply & unblock a blocked task (`decisions` approval) |
 | `f` | Assign task `for` an agent profile (blank returns to open pool) |
 | `c` | Mark task completed (claims it for you first if no one holds it) |
+| `v` | In a thread, show data blocks as raw JSON / back to fields |
 | `/` / `Esc` | Filter by keyword / clear filter or go back |
 | `t` | Toggle Dark / Light mode |
 | `r` / `R` | Refresh board data / Reload `board-tui` in place |

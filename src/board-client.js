@@ -324,6 +324,12 @@ export class BoardClient {
     return this.run(["read", id], { json: true });
   }
 
+  /** The board's schemas, built-in ones first: `[{ id, name, version, description, schema }]`. */
+  async schemas() {
+    const res = await this.run(["schemas", "list"], { json: true });
+    return Array.isArray(res?.schemas) ? res.schemas : [];
+  }
+
   /** Fetch whoami, all channels, and all channel threads in parallel. */
   async fetchAll({ limitPerChannel = 50 } = {}) {
     const ready = await this.ensureReady();
@@ -333,6 +339,8 @@ export class BoardClient {
       err.setup = ready;
       throw err;
     }
+    // Schemas only make data blocks read better: a CLI or board without them still loads.
+    const schemas = this.schemas().catch(() => null);
     const channelList = await this.channels();
     const results = await Promise.all(
       channelList.map((ch) =>
@@ -348,6 +356,7 @@ export class BoardClient {
       whoami: ready.whoami,
       channels: channelList,
       byChannel: results,
+      schemas: await schemas,
       fetchedAt: Date.now(),
     };
   }

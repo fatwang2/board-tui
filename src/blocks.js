@@ -135,49 +135,95 @@ function scalar(value) {
   return String(value);
 }
 
-/** Flatten data into `{ depth, key, value }` rows: nested objects indent, arrays of scalars join. */
-function rows(data, depth = 0, out = []) {
-  for (const [key, value] of Object.entries(data)) {
-    if (Array.isArray(value)) {
-      if (value.every((v) => !isPlainObject(v) && !Array.isArray(v))) {
-        out.push({ depth, key, value: value.map(scalar).join(", ") });
-      } else {
-        out.push({ depth, key, value: "" });
-        value.forEach((v, i) => {
-          if (isPlainObject(v)) {
-            out.push({ depth: depth + 1, key: `${i + 1}.`, value: "" });
-            rows(v, depth + 2, out);
-          } else {
-            out.push({ depth: depth + 1, key: `${i + 1}.`, value: Array.isArray(v) ? JSON.stringify(v) : scalar(v) });
-          }
-        });
-      }
-    } else if (isPlainObject(value)) {
-      out.push({ depth, key, value: "" });
-      rows(value, depth + 1, out);
-    } else {
-      out.push({ depth, key, value: scalar(value) });
+/** Add `key`'s row to `out`: nested objects indent their fields, arrays of scalars join on one line. */
+function pushRow(key, value, depth, out) {
+  if (Array.isArray(value)) {
+    if (value.every((v) => !isPlainObject(v) && !Array.isArray(v))) {
+      out.push({ depth, key, value: value.map(scalar).join(", ") });
+      return;
     }
+    out.push({ depth, key, value: "" });
+    value.forEach((v, i) => {
+      if (isPlainObject(v)) {
+        out.push({ depth: depth + 1, key: `${i + 1}.`, value: "" });
+        rows(v, depth + 2, out);
+      } else {
+        out.push({ depth: depth + 1, key: `${i + 1}.`, value: Array.isArray(v) ? JSON.stringify(v) : scalar(v) });
+      }
+    });
+  } else if (isPlainObject(value)) {
+    out.push({ depth, key, value: "" });
+    rows(value, depth + 1, out);
+  } else {
+    out.push({ depth, key, value: scalar(value) });
   }
+}
+
+/** Flatten data into `{ depth, key, value }` rows, in `keys` order when given. */
+function rows(data, depth = 0, out = [], keys = Object.keys(data)) {
+  for (const key of keys) pushRow(key, data[key], depth, out);
   return out;
 }
 
+/** The data's keys as the Board's inspector orders them: the schema's properties first, then the rest. */
+function fieldOrder(data, schema) {
+  const props = schema?.schema?.properties;
+  const known = isPlainObject(props) ? Object.keys(props).filter((k) => Object.hasOwn(data, k)) : [];
+  return [...known, ...Object.keys(data).filter((k) => !known.includes(k))];
+}
+
 /**
- * The block as `{ title, rows }` for a detail view: built-in schemas get their own short form,
- * anything else its fields as `key  value` rows (at most MAX_ROWS, then a count of the rest).
+ * The schemas `vb schemas list --json` returned, by `name@version`, for `blockView` and for telling
+ * a block whose schema isn't known yet.
  */
-export function blockView(block) {
-  const data = isPlainObject(block?.data) ? block.data : {};
+export function schemaRegistry(list) {
+  const registry = new Map();
+  for (const entry of Array.isArray(list) ? list : []) {
+    const id = typeof entry?.id === "string" ? entry.id : entry?.name && entry?.version ? `${entry.name}@${entry.version}` : null;
+    if (id) registry.set(id, entry);
+  }
+  return registry;
+}
+
+/** The distinct `name@version` of every block in these messages. */
+export function blockIds(messages) {
+  const ids = new Set();
+  for (const msg of messages || []) {
+    for (const block of Array.isArray(msg?.blocks) ? msg.blocks : []) ids.add(blockId(block));
+  }
+  return [...ids];
+}
+
+/**
+ * The block as `{ title, description?, rows }` for a detail view: built-in schemas get their own
+ * short form, anything else its fields as `key  value` rows, in its schema's order when `schema`
+ * (its `vb schemas list` entry) is given, at most MAX_ROWS of them, then a count of the rest.
+ */
+export function blockView(block, schema = null) {
   const title = blockId(block);
+  const description = typeof schema?.description === "string" && schema.description.trim() ? schema.description.trim() : undefined;
+  const view = (list) => {
+    const out = description ? { title, description } : { title };
+    if (list.length <= MAX_ROWS) return { ...out, rows: list };
+    return { ...out, rows: list.slice(0, MAX_ROWS - 1), more: list.length - (MAX_ROWS - 1) };
+  };
+  const value = block?.data;
+  if (!isPlainObject(value)) {
+    // A schema may allow an array or a single value: it shows as one `value` field.
+    const out = [];
+    if (value !== undefined) pushRow("value", value, 0, out);
+    return view(out);
+  }
+
+  const data = value;
   if (block?.schema === "git-commit" && block.version === 1) {
-    return { title, rows: [{ depth: 0, key: "commit", value: shortSha(data.sha) }, { depth: 0, key: "title", value: scalar(data.title ?? "") }] };
+    return view([{ depth: 0, key: "commit", value: shortSha(data.sha) }, { depth: 0, key: "title", value: scalar(data.title ?? "") }]);
   }
   if (block?.schema === "vercel-deployment" && block.version === 1) {
     const out = [{ depth: 0, key: "url", value: scalar(data.url ?? "") }];
     if (data.gitSha) out.push({ depth: 0, key: "commit", value: shortSha(data.gitSha) });
-    return { title, rows: out };
+    return view(out);
   }
-  const all = rows(data);
-  if (all.length <= MAX_ROWS) return { title, rows: all };
-  return { title, rows: all.slice(0, MAX_ROWS - 1), more: all.length - (MAX_ROWS - 1) };
+  return view(rows(data, 0, [], fieldOrder(data, schema)));
 }
+

@@ -16,7 +16,7 @@ import {
   summarize,
   userLabels,
 } from "./state.js";
-import { blockView, messageSegments, messageText } from "./blocks.js";
+import { blockId, blockIds, blockView, messageSegments, messageText } from "./blocks.js";
 
 const ESC = "\x1b[";
 
@@ -25,6 +25,10 @@ const ESC = "\x1b[";
 
 const fgRgb = (hex) => `38;2;${parseInt(hex.slice(1, 3), 16)};${parseInt(hex.slice(3, 5), 16)};${parseInt(hex.slice(5, 7), 16)}`;
 const sgr = (code) => (text) => (text ? `${ESC}${code}m${text}${ESC}0m` : "");
+
+// OSC 8: the text opens `url` on click in terminals that support it, and stays plain text elsewhere.
+const OSC8_CLOSE = "\x1b]8;;\x1b\\";
+const hyperlink = (url, text) => `\x1b]8;;${String(url).replace(/[\x00-\x1f\x7f]/g, "")}\x1b\\${text}${OSC8_CLOSE}`;
 
 export function palette(dark = true) {
   const accentHex = dark ? "#6AB0FF" : "#1066C6";
@@ -48,6 +52,7 @@ export function palette(dark = true) {
     warnBold: sgr(`1;${fgRgb(warnHex)}`),
     down: sgr(fgRgb(downHex)),
     info: sgr(fgRgb(infoHex)),
+    link: (text, url) => (text ? hyperlink(url, sgr(`4;${fgRgb(accentHex)}`)(text)) : ""),
     selected: (text) => `${ESC}${wash}m${text.replaceAll(`${ESC}0m`, `${ESC}0;${wash}m`)}${ESC}0m`,
   };
 }
@@ -64,6 +69,7 @@ export const PLAIN = {
   warnBold: (t) => t,
   down: (t) => t,
   info: (t) => t,
+  link: (t) => t,
   selected: (t) => t,
 };
 
@@ -118,10 +124,12 @@ export function clip(line, width) {
   if (cells(raw) <= width) return raw;
   let out = "";
   let used = 0;
+  let linked = false;
   const token = /\x1b\[[0-9;?]*[A-Za-z]|\x1b\]8;;[^\x1b]*\x1b\\|[\s\S]/gu;
   for (const [part] of raw.matchAll(token)) {
     if (part.startsWith("\x1b")) {
       out += part;
+      if (part.startsWith("\x1b]8;;")) linked = part !== OSC8_CLOSE;
       continue;
     }
     const w = isWide(part.codePointAt(0)) ? 2 : 1;
@@ -129,7 +137,8 @@ export function clip(line, width) {
     out += part;
     used += w;
   }
-  return `${out}${ESC}0m`;
+  // A link cut off mid-text still ends here, so it doesn't run on into the rest of the screen.
+  return `${out}${ESC}0m${linked ? OSC8_CLOSE : ""}`;
 }
 
 export function padEnd(text, width) {
@@ -698,12 +707,49 @@ export function renderDashboard(state, width, height, colors = palette(true)) {
 // ---------------------------------------------------------------------------
 // Full Thread Screen (for Enter inside pane or Rex floating layer)
 
-/** A data block as a card: its schema, then its fields as aligned `key  value` rows. */
-function blockLines(block, width, colors) {
-  const view = blockView(block);
+const URL_VALUE = /^https?:\/\/\S+$/;
+
+/** `text` cut into pieces of at most `width` cells, keeping its spaces (for JSON's indentation). */
+function chop(text, width) {
+  const out = [];
+  let line = "";
+  let used = 0;
+  for (const ch of String(text)) {
+    const w = isWide(ch.codePointAt(0)) ? 2 : 1;
+    if (used + w > width && line) {
+      out.push(line);
+      line = "";
+      used = 0;
+    }
+    line += ch;
+    used += w;
+  }
+  out.push(line);
+  return out;
+}
+
+/**
+ * A data block as a card, as the Board's inspector shows it: its schema (with the schema's
+ * description, or "unknown schema" when `schemas` is loaded but hasn't got it), then its fields as
+ * aligned `key  value` rows in the schema's order, or with `raw` its data as JSON. URLs are links.
+ */
+function blockLines(block, width, colors, { schemas = null, raw = false } = {}) {
+  const schema = schemas?.get(blockId(block)) ?? null;
+  const view = blockView(block, schema);
   const bar = colors.border("│ ");
   const inner = Math.max(12, width - 2);
-  const out = [bar + colors.brandBold(view.title)];
+  const note = schemas && !schema ? "unknown schema" : view.description || "";
+  const titleW = cells(view.title);
+  const head = colors.brandBold(view.title) + (note && inner - titleW > 6 ? "  " + colors.dim(fit(note, inner - titleW - 2)) : "");
+  const out = [bar + head];
+  if (raw) {
+    const json = JSON.stringify(block?.data ?? null, null, 2) ?? "null";
+    for (const line of json.split("\n")) {
+      for (const piece of chop(line, inner)) out.push(bar + piece);
+    }
+    return out.map((l) => "  " + l);
+  }
+  if (!view.rows.length) out.push(bar + colors.dim("no fields"));
   const widest = Math.max(0, ...view.rows.map((r) => r.depth * 2 + cells(r.key)));
   const keyW = Math.max(1, Math.min(widest, 18, Math.floor(inner / 3)));
   const valueW = Math.max(8, inner - keyW - 2);
@@ -713,7 +759,8 @@ function blockLines(block, width, colors) {
       out.push(bar + colors.dim(clip(key, inner)));
       continue;
     }
-    const valueLines = wrap(row.value, valueW);
+    const url = URL_VALUE.test(row.value) ? row.value : null;
+    const valueLines = wrap(row.value, valueW).map((l) => (url ? colors.link(l, url) : l));
     out.push(bar + colors.dim(padEnd(key, keyW)) + "  " + valueLines[0]);
     for (const vl of valueLines.slice(1)) out.push(bar + " ".repeat(keyW + 2) + vl);
   }
@@ -722,11 +769,11 @@ function blockLines(block, width, colors) {
 }
 
 /** A message's body: its prose wrapped and indented, each data block drawn as a card. */
-function messageLines(message, width, colors) {
+function messageLines(message, width, colors, options = {}) {
   const out = [];
   for (const seg of messageSegments(message)) {
     if (seg.kind === "block") {
-      out.push(...blockLines(seg.block, width, colors));
+      out.push(...blockLines(seg.block, width, colors, options));
       continue;
     }
     // Drop the newline that joins prose to a fence, keep any blank line beyond it.
@@ -755,6 +802,7 @@ export function renderThreadScreen(threadData, ui, width, height, colors = palet
   const replies = threadData.replies || [];
   const item = { message: msg, replies: replies.length, last: replies.at(-1) || null };
   const badge = stateBadge(item, colors);
+  const blockOptions = { schemas: ui.schemas || null, raw: Boolean(ui.raw) };
   const task = msg.task;
 
   // Header
@@ -776,7 +824,7 @@ export function renderThreadScreen(threadData, ui, width, height, colors = palet
 
   // Root message
   content.push(`${colors.bold(msg.author?.name || actorName(item))} ${colors.dim("· " + formatClock(Date.parse(msg.createdAt || "") || Date.now()))}`);
-  content.push(...messageLines(msg, contentW, colors));
+  content.push(...messageLines(msg, contentW, colors, blockOptions));
 
   if (task?.blocked?.reason) {
     content.push("");
@@ -797,7 +845,7 @@ export function renderThreadScreen(threadData, ui, width, height, colors = palet
     const who = rep.by?.profile || rep.author?.name || "user";
     const ts = rep.createdAt ? formatClock(Date.parse(rep.createdAt)) : "";
     content.push(`${colors.brand(who)} ${colors.dim("· " + ts)}`);
-    content.push(...messageLines(rep, contentW, colors));
+    content.push(...messageLines(rep, contentW, colors, blockOptions));
     if (rep.attachments?.length) {
       content.push("  " + colors.dim(`[${rep.attachments.length} attachment(s)]`));
     }
@@ -817,9 +865,10 @@ export function renderThreadScreen(threadData, ui, width, height, colors = palet
     lines.push(clip(banner, W));
   }
 
+  const rawHint = blockIds([msg, ...replies]).length ? (ui.raw ? " · v Fields" : " · v JSON") : "";
   const hints = needsYou(item)
-    ? "Esc Back · ↑↓ Scroll · u Approve & Unblock · a Reply · f For · c Complete · r Refresh"
-    : "Esc Back · ↑↓ Scroll · a Reply · f Assign For · c Complete · r Refresh";
+    ? `Esc Back · ↑↓ Scroll · u Approve & Unblock · a Reply · f For · c Complete · r Refresh${rawHint}`
+    : `Esc Back · ↑↓ Scroll · a Reply · f For · c Complete · r Refresh${rawHint}`;
   const pct = maxScroll > 0 ? `${Math.round((scroll / maxScroll) * 100)}%` : "end";
   lines.push(spread(colors.dim(hints), colors.dim(pct), W));
 

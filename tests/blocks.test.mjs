@@ -1,13 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  blockIds,
   blockSummary,
   blockView,
   findBlockFences,
   messageSegments,
   messageText,
+  schemaRegistry,
 } from "../src/blocks.js";
-import { PLAIN, cells, palette, renderDashboard, renderThreadScreen, strip } from "../src/format.js";
+import { BoardClient } from "../src/board-client.js";
+import { PLAIN, cells, clip, palette, renderDashboard, renderThreadScreen, strip } from "../src/format.js";
 import { itemTitle, normalizeActivity } from "../src/state.js";
 
 const fence = (id, data) => "```json#" + id + "\n" + JSON.stringify(data, null, 2) + "\n```";
@@ -177,4 +180,111 @@ test("thread screen draws blocks as cards and the dashboard lists their summary"
   const dash = renderDashboard(state, 160, 40, PLAIN).lines.join("\n");
   assert.ok(dash.includes("[decision@1] roll back"), dash);
   assert.ok(!dash.includes("```"));
+});
+
+// As `vb schemas list --json` gives them (trimmed).
+const schemaList = [
+  { id: "git-commit@1", name: "git-commit", version: 1, description: "A Git commit, by its full SHA and the first line of its message.", schema: { type: "object", properties: { sha: {}, title: {} } }, builtIn: true },
+  { id: "chart@1", name: "chart", version: 1, description: "a bar chart", schema: { type: "object", properties: { title: { type: "string" }, x: {}, y: {} } }, builtIn: false },
+  { id: "order@1", name: "order", version: 1, description: "", schema: { type: "object", properties: { zeta: { description: "last" }, alpha: {}, mid: {} } }, builtIn: false },
+];
+
+test("blockView orders fields as the schema does, and shows any data", () => {
+  const registry = schemaRegistry(schemaList);
+  assert.deepEqual([...registry.keys()], ["git-commit@1", "chart@1", "order@1"]);
+  assert.equal(schemaRegistry(null).size, 0);
+
+  // The schema's properties first, in its order, then fields it doesn't name.
+  const block = { schema: "order", version: 1, data: { mid: "m", extra: "e", zeta: "z", alpha: 1 } };
+  const view = blockView(block, registry.get("order@1"));
+  assert.deepEqual(view.rows.map((r) => r.key), ["zeta", "alpha", "mid", "extra"]);
+  assert.equal(view.description, undefined);
+  // Without a schema: the data's own order.
+  assert.deepEqual(blockView(block).rows.map((r) => r.key), ["mid", "extra", "zeta", "alpha"]);
+  assert.equal(blockView({ schema: "chart", version: 1, data: chart }, registry.get("chart@1")).description, "a bar chart");
+
+  assert.deepEqual(blockView({ schema: "empty", version: 1, data: {} }).rows, []);
+  assert.deepEqual(blockView({ schema: "list", version: 1, data: ["a", "b"] }).rows, [{ depth: 0, key: "value", value: "a, b" }]);
+  assert.deepEqual(blockView({ schema: "n", version: 1, data: 3 }).rows, [{ depth: 0, key: "value", value: "3" }]);
+
+  const root = message("x", [{ schema: "chart", version: 1, data: chart }]);
+  const rep = message("y", [{ schema: "chart", version: 1, data: chart }, { schema: "order", version: 1, data: {} }]);
+  assert.deepEqual(blockIds([root, rep, message("z", undefined)]), ["chart@1", "order@1"]);
+});
+
+test("thread cards carry the schema's description, mark unknown schemas, and show raw JSON", () => {
+  const deploy = { url: "https://shop-abc123.vercel.app", gitSha: sha };
+  const root = message(`p95 jumped\n\n${fence("chart@1", chart)}\n\n${fence("vercel-deployment@1", deploy)}`, [
+    { schema: "chart", version: 1, data: chart },
+    { schema: "vercel-deployment", version: 1, data: deploy },
+  ]);
+  const reply = message(fence("decision@1", decision), [{ schema: "decision", version: 1, data: decision }], {
+    id: "msg_0b1c2d3e-0000-4000-8000-000000000001_2",
+    re: root.id,
+  });
+  const thread = { message: root, replies: [reply] };
+  const schemas = schemaRegistry(schemaList);
+  const render = (ui, w = 100, colors = PLAIN) => renderThreadScreen(thread, { scroll: 0, ...ui }, w, 60, colors).lines.map((l) => strip(l).trimEnd());
+
+  // Before the schemas load nothing is marked; after, known ones show their description.
+  let body = render({});
+  assert.ok(body.includes("  │ chart@1"), body.join("\n"));
+  assert.ok(body.includes("  │ decision@1"));
+  body = render({ schemas });
+  assert.ok(body.includes("  │ chart@1  a bar chart"), body.join("\n"));
+  assert.ok(body.includes("  │ decision@1  unknown schema"));
+  assert.ok(body.includes("  │ vercel-deployment@1  unknown schema"));
+  assert.ok(body.at(-1).includes("v JSON"));
+
+  // Raw: the data as indented JSON, the same in every card.
+  body = render({ schemas, raw: true });
+  assert.ok(body.includes("  │ chart@1  a bar chart"));
+  assert.ok(body.includes('  │   "title": "checkout p95, ms",'), body.join("\n"));
+  assert.ok(body.includes('  │     "mon",'));
+  assert.ok(!body.some((l) => l.includes("  │ title  checkout")));
+  assert.ok(body.at(-1).includes("v Fields"));
+
+  // An empty block says so; a thread without blocks has no JSON toggle.
+  const empty = message(fence("order@1", {}), [{ schema: "order", version: 1, data: {} }]);
+  assert.ok(renderThreadScreen({ message: empty, replies: [] }, { scroll: 0 }, 80, 20, PLAIN).lines.some((l) => l.includes("│ no fields")));
+  const plain = renderThreadScreen({ message: message("hi", []), replies: [] }, { scroll: 0 }, 80, 20, PLAIN).lines;
+  assert.ok(!plain.at(-1).includes("JSON"));
+
+  // URLs are links in a color terminal, plain text without colors; nothing overflows.
+  const colored = renderThreadScreen(thread, { scroll: 0, schemas }, 100, 60, palette(true)).lines.join("\n");
+  assert.ok(colored.includes("\x1b]8;;https://shop-abc123.vercel.app\x1b\\"));
+  assert.ok(!render({ schemas }).join("\n").includes("\x1b"));
+  for (const w of [40, 60, 100]) {
+    for (const ui of [{ schemas }, { schemas, raw: true }]) {
+      for (const colors of [PLAIN, palette(true)]) {
+        for (const line of renderThreadScreen(thread, { scroll: 0, ...ui }, w, 60, colors).lines) {
+          assert.ok(cells(line) <= w, `overflow at ${w}: ${strip(line)}`);
+        }
+      }
+    }
+  }
+});
+
+test("clip ends a link it cuts off", () => {
+  const link = palette(true).link("https://example.com/a/long/path", "https://example.com/a/long/path");
+  const cut = clip(`go ${link} now`, 10);
+  assert.equal(strip(cut), "go https:/");
+  assert.ok(cut.endsWith("\x1b]8;;\x1b\\"));
+  // A link that fits is left as it is, closed once.
+  assert.equal(clip(link, 80), link);
+  assert.equal(clip(`${link} after`, 34).split("\x1b]8;;\x1b\\").length, 2);
+});
+
+test("fetchAll brings the board's schemas along, and loads without them", async () => {
+  const client = new BoardClient({ bin: ["/bin/false"] });
+  client.ensureReady = async () => ({ ok: true, whoami: { user: "me" } });
+  client.channels = async () => ["ops"];
+  client.readChannel = async (channel) => ({ channel, threads: [] });
+  client.schemas = async () => schemaList;
+  assert.deepEqual((await client.fetchAll()).schemas, schemaList);
+
+  client.schemas = async () => { throw new Error("unknown command schemas"); };
+  const data = await client.fetchAll();
+  assert.equal(data.schemas, null);
+  assert.deepEqual(data.channels, ["ops"]);
 });

@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { BoardClient, findBinaryOnPath } from "./board-client.js";
 import { classifyInstallFailure, manualInstallCommand, missingPackages, npmGlobalBin, runInstall } from "./cli-setup.js";
 import { RELOAD_EXIT_CODE, writeHandoff } from "./reload.js";
+import { blockIds, schemaRegistry } from "./blocks.js";
 import {
   cells,
   offersVercelLogin,
@@ -210,7 +211,11 @@ export async function runDashboard(options = {}) {
     regions: [],
     // Mode: "dashboard" | "thread"
     mode: "dashboard",
-    thread: { id: null, data: null, loading: false, scroll: 0, maxScroll: 0, error: "", notice: "" },
+    thread: { id: null, data: null, loading: false, scroll: 0, maxScroll: 0, error: "", notice: "", raw: false },
+    // The board's schemas by `name@version` (null until loaded, or when the CLI can't list them),
+    // and the ones a thread had that weren't in it, already looked for again.
+    schemas: null,
+    schemasChecked: new Set(),
     // Active modal overlay (null when closed)
     modal: null,
   };
@@ -287,7 +292,7 @@ export async function runDashboard(options = {}) {
       lines = renderSetupScreen(state.setup, W, H, colors);
       state.regions = [];
     } else if (state.mode === "thread") {
-      const res = renderThreadScreen(state.thread.data, state.thread, W, H, colors);
+      const res = renderThreadScreen(state.thread.data, { ...state.thread, schemas: state.schemas }, W, H, colors);
       lines = res.lines;
       state.thread.maxScroll = res.maxScroll;
       state.regions = [];
@@ -318,6 +323,10 @@ export async function runDashboard(options = {}) {
       state.whoami = data.whoami || state.whoami;
       state.channels = data.channels;
       state.items = collectItems(data.byChannel);
+      if (data.schemas) {
+        state.schemas = schemaRegistry(data.schemas);
+        state.schemasChecked.clear();
+      }
       state.fetchedAt = data.fetchedAt;
       state.loading = false;
       recomputeVisible();
@@ -370,10 +379,30 @@ export async function runDashboard(options = {}) {
     draw();
   }
 
+  /**
+   * A schema registered after the board loaded isn't in `state.schemas` yet: list them again, once
+   * per schema, before its blocks are marked "unknown schema" for good (as the Board's inspector does).
+   */
+  async function checkSchemas(threadData) {
+    if (!state.schemas || !threadData?.message) return;
+    const missing = blockIds([threadData.message, ...(threadData.replies || [])])
+      .filter((id) => !state.schemas.has(id) && !state.schemasChecked.has(id));
+    if (!missing.length) return;
+    for (const id of missing) state.schemasChecked.add(id);
+    try {
+      state.schemas = schemaRegistry(await client.schemas());
+      draw();
+    } catch {
+      // Keep what we have: the cards still show, only marked as unknown.
+    }
+  }
+
   async function openThread(id) {
     if (!id) return;
     state.mode = "thread";
-    state.thread = { id, data: null, loading: true, scroll: 0, maxScroll: 0, error: "", notice: "" };
+    // Refreshing the open thread keeps it showing JSON or fields as it was.
+    const raw = state.thread.id === id && state.thread.raw;
+    state.thread = { id, data: null, loading: true, scroll: 0, maxScroll: 0, error: "", notice: "", raw };
     draw();
     try {
       const data = await client.readThread(id);
@@ -381,6 +410,7 @@ export async function runDashboard(options = {}) {
         state.thread.data = data;
         state.thread.loading = false;
         draw();
+        checkSchemas(data);
       }
     } catch (err) {
       if (state.thread.id === id) {
@@ -411,6 +441,7 @@ export async function runDashboard(options = {}) {
           if (state.mode === "thread" && state.thread.id === applied.touchedId) {
             state.thread.data = data;
             draw();
+            checkSchemas(data);
           }
         }).catch(() => {});
       }
@@ -859,6 +890,10 @@ export async function runDashboard(options = {}) {
         else if (key.text === "r") openThread(state.thread.id);
         else if (key.text === "R") requestReload();
         else if (key.text === "t") toggleTheme();
+        else if (key.text === "v") {
+          state.thread.raw = !state.thread.raw;
+          draw();
+        }
       }
       return;
     }
@@ -1020,7 +1055,7 @@ export async function runThreadLayer(id, options = {}) {
   const term = createScreen();
   let dark = await detectDark();
   let colors = palette(dark);
-  const ui = { loading: true, scroll: 0, maxScroll: 0, error: "", notice: "" };
+  const ui = { loading: true, scroll: 0, maxScroll: 0, error: "", notice: "", raw: false, schemas: null };
   let threadData = null;
   let closed = false;
 
@@ -1035,7 +1070,9 @@ export async function runThreadLayer(id, options = {}) {
     ui.loading = true;
     draw();
     try {
-      threadData = await client.readThread(id);
+      const [data, schemas] = await Promise.all([client.readThread(id), client.schemas().catch(() => null)]);
+      threadData = data;
+      if (schemas) ui.schemas = schemaRegistry(schemas);
       ui.loading = false;
       ui.error = "";
     } catch (err) {
@@ -1067,6 +1104,9 @@ export async function runThreadLayer(id, options = {}) {
         draw();
       } else if (key.name === "text" && key.text === "r") {
         load();
+      } else if (key.name === "text" && key.text === "v") {
+        ui.raw = !ui.raw;
+        draw();
       } else if (key.name === "text" && key.text === "t") {
         dark = !dark;
         colors = palette(dark);
