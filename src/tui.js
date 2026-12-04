@@ -21,6 +21,7 @@ import {
   filterActivities,
   filterItems,
   itemState,
+  itemTitle,
   recordActivity,
 } from "./state.js";
 
@@ -480,7 +481,7 @@ export async function runDashboard(options = {}) {
       kind: andUnblock ? "unblock" : "reply",
       targetId: item.message.id,
       title: andUnblock ? "Approve & Unblock" : "Reply to Thread",
-      subtitle: `${item.message.channel} · ${item.message.text.slice(0, 60)}`,
+      subtitle: `${item.message.channel} · ${itemTitle(item).slice(0, 60)}`,
       fields: [
         {
           key: "text",
@@ -532,7 +533,7 @@ export async function runDashboard(options = {}) {
       kind: "complete",
       targetId: item.message.id,
       title: "Complete Task",
-      subtitle: item.message.text.slice(0, 70),
+      subtitle: itemTitle(item).slice(0, 70),
       fields: [
         { key: "result", label: "Result summary (optional)", value: "", placeholder: "Done, verified." },
       ],

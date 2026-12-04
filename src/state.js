@@ -1,4 +1,5 @@
 // Pure state normalization, filtering, sorting, and dashboard KPI summaries.
+import { messageText } from "./blocks.js";
 
 export const VIEWS = [
   { id: "activity", label: "Activity" },
@@ -39,7 +40,7 @@ export function needsYou(item) {
 
 /** First non-empty line, normalized for single-line table title. */
 export function itemTitle(item) {
-  const text = (item?.message?.text || "").trim();
+  const text = messageText(item?.message).trim();
   if (!text) return "(empty)";
   const firstLine = text.split(/\r?\n/).find((l) => l.trim()) || text;
   return firstLine.replace(/\s+/g, " ").trim();
@@ -350,12 +351,13 @@ export function normalizeActivity(event) {
     "—";
   const createdAt = event.createdAt || msg.createdAt || "";
   const createdMs = createdAt ? Date.parse(createdAt) : Date.now();
-  const rootText = singleLine(msg.text || payload.text || "");
+  const text = msg.text ? messageText(msg) : payload.text || "";
+  const rootText = singleLine(text);
 
   let label = type;
   let tone = "dim";
   let summary = rootText || "(no text)";
-  let detail = msg.text || payload.text || "";
+  let detail = text;
 
   if (type === "message.posted") {
     if (msg.re || payload.re) {

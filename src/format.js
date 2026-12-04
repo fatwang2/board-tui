@@ -16,6 +16,7 @@ import {
   summarize,
   userLabels,
 } from "./state.js";
+import { blockView, messageSegments, messageText } from "./blocks.js";
 
 const ESC = "\x1b[";
 
@@ -372,12 +373,12 @@ function renderSelectedCard(item, width, height, colors, now) {
     lines.push("");
     const lastBy = item.last.by?.profile || item.last.author?.name || "reply";
     lines.push(colors.dim(`Latest (${item.replies || 1} · ${lastBy}):`));
-    for (const rl of wrap(item.last.text, inner).slice(0, 3)) {
+    for (const rl of wrap(messageText(item.last), inner).slice(0, 3)) {
       lines.push(colors.dim(rl));
     }
   } else {
     // Show extra body lines if the root text has more than the title
-    const rest = (msg.text || "").trim();
+    const rest = messageText(msg).trim();
     if (rest.length > itemTitle(item).length + 2) {
       lines.push("");
       for (const bl of wrap(rest, inner).slice(1, 4)) {
@@ -697,6 +698,45 @@ export function renderDashboard(state, width, height, colors = palette(true)) {
 // ---------------------------------------------------------------------------
 // Full Thread Screen (for Enter inside pane or Rex floating layer)
 
+/** A data block as a card: its schema, then its fields as aligned `key  value` rows. */
+function blockLines(block, width, colors) {
+  const view = blockView(block);
+  const bar = colors.border("│ ");
+  const inner = Math.max(12, width - 2);
+  const out = [bar + colors.brandBold(view.title)];
+  const widest = Math.max(0, ...view.rows.map((r) => r.depth * 2 + cells(r.key)));
+  const keyW = Math.max(1, Math.min(widest, 18, Math.floor(inner / 3)));
+  const valueW = Math.max(8, inner - keyW - 2);
+  for (const row of view.rows) {
+    const key = " ".repeat(row.depth * 2) + row.key;
+    if (row.value === "") {
+      out.push(bar + colors.dim(clip(key, inner)));
+      continue;
+    }
+    const valueLines = wrap(row.value, valueW);
+    out.push(bar + colors.dim(padEnd(key, keyW)) + "  " + valueLines[0]);
+    for (const vl of valueLines.slice(1)) out.push(bar + " ".repeat(keyW + 2) + vl);
+  }
+  if (view.more) out.push(bar + colors.dim(`… ${view.more} more`));
+  return out.map((l) => "  " + l);
+}
+
+/** A message's body: its prose wrapped and indented, each data block drawn as a card. */
+function messageLines(message, width, colors) {
+  const out = [];
+  for (const seg of messageSegments(message)) {
+    if (seg.kind === "block") {
+      out.push(...blockLines(seg.block, width, colors));
+      continue;
+    }
+    // Drop the newline that joins prose to a fence, keep any blank line beyond it.
+    const text = seg.text.replace(/^\r?\n/, "").replace(/\r?\n$/, "");
+    if (!text.trim()) continue;
+    for (const l of wrap(text, width)) out.push("  " + l);
+  }
+  return out.length ? out : ["  "];
+}
+
 export function renderThreadScreen(threadData, ui, width, height, colors = palette(true)) {
   const W = Math.max(40, width);
   const H = Math.max(10, height);
@@ -736,7 +776,7 @@ export function renderThreadScreen(threadData, ui, width, height, colors = palet
 
   // Root message
   content.push(`${colors.bold(msg.author?.name || actorName(item))} ${colors.dim("· " + formatClock(Date.parse(msg.createdAt || "") || Date.now()))}`);
-  for (const l of wrap(msg.text || "", contentW)) content.push("  " + l);
+  content.push(...messageLines(msg, contentW, colors));
 
   if (task?.blocked?.reason) {
     content.push("");
@@ -757,7 +797,7 @@ export function renderThreadScreen(threadData, ui, width, height, colors = palet
     const who = rep.by?.profile || rep.author?.name || "user";
     const ts = rep.createdAt ? formatClock(Date.parse(rep.createdAt)) : "";
     content.push(`${colors.brand(who)} ${colors.dim("· " + ts)}`);
-    for (const l of wrap(rep.text || "", contentW)) content.push("  " + l);
+    content.push(...messageLines(rep, contentW, colors));
     if (rep.attachments?.length) {
       content.push("  " + colors.dim(`[${rep.attachments.length} attachment(s)]`));
     }
