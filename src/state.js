@@ -312,7 +312,15 @@ export function applyTailEvent(items, channels, event) {
   // Reply landed in an existing thread
   if (idx >= 0) {
     const existing = items[idx];
-    const isNewReply = event.type === "message.posted" && existing?.last?.id !== msg.id;
+    const last = existing?.last;
+    // `vb tail --last N` replays replies the initial read already counted (and so does a reconnect):
+    // only a reply newer than the latest one known is new. An update to that latest one (an edit,
+    // a label) refreshes it; a replayed post of it, or anything about an older reply, changes nothing.
+    const posted = event.type === "message.posted";
+    const isLast = last?.id === msg.id;
+    const isNewReply = posted && !isLast && isNewerThan(msg, last);
+    const updatesLast = isLast && !posted;
+    if (!isNewReply && !updatesLast) return { items, channels: nextChannels, touchedId: rootId };
     const updated = {
       ...existing,
       replies: (existing.replies || 0) + (isNewReply ? 1 : 0),
@@ -323,6 +331,15 @@ export function applyTailEvent(items, channels, event) {
   }
 
   return { items, channels: nextChannels, touchedId: rootId };
+}
+
+/** Whether `msg` was posted after `last` (true when there is no `last`, or a time is missing). */
+function isNewerThan(msg, last) {
+  if (!last) return true;
+  const a = Date.parse(msg?.createdAt ?? "");
+  const b = Date.parse(last?.createdAt ?? "");
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return true;
+  return a > b;
 }
 
 // ---------------------------------------------------------------------------

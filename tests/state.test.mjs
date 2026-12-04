@@ -100,6 +100,42 @@ test("applyTailEvent updates roots, replies, and new channels live", () => {
   assert.equal(itemState(r2.items[0]), "ready");
 });
 
+test("applyTailEvent doesn't count replies the initial read already has", () => {
+  const reply = (n, text = `reply ${n}`) => ({
+    id: `m1_${n}`,
+    re: "m1",
+    channel: "general",
+    text,
+    createdAt: `2026-12-01T00:0${n}:00Z`,
+    by: { profile: "claude" },
+  });
+  // As `vb read` gives it: three replies, the latest is m1_4.
+  const read = { ...makeItem({ id: "m1", channel: "general", state: "ready" }), replies: 3, last: reply(4) };
+  const posted = (msg) => ({ type: "message.posted", message: msg });
+  const apply = (items, events) => events.reduce((acc, ev) => applyTailEvent(acc, ["general"], ev).items, items);
+
+  // `vb tail --last 50` replays all three: nothing changes.
+  let items = apply([read], [posted(reply(2)), posted(reply(3)), posted(reply(4))]);
+  assert.equal(items[0].replies, 3);
+  assert.equal(items[0].last.id, "m1_4");
+
+  // A new reply counts once; the latest reply's edit refreshes it without counting.
+  items = apply(items, [posted(reply(5)), { type: "message.edited", message: reply(5, "reply 5, edited") }]);
+  assert.equal(items[0].replies, 4);
+  assert.equal(items[0].last.text, "reply 5, edited");
+
+  // An older reply's edit, and a reconnect replaying everything again, leave it as it is.
+  const before = items;
+  items = apply(items, [{ type: "message.edited", message: reply(3, "old, edited") }, posted(reply(2)), posted(reply(3)), posted(reply(4)), posted(reply(5))]);
+  assert.equal(items[0].replies, 4);
+  assert.equal(items[0].last.id, "m1_5");
+  assert.equal(items, before);
+
+  // A thread with no replies yet counts the first one.
+  const fresh = apply([makeItem({ id: "m1", channel: "general" })], [posted(reply(1))]);
+  assert.equal(fresh[0].replies, 1);
+});
+
 test("formatAge formats seconds, minutes, hours, days", () => {
   assert.equal(formatAge(42_000), "42s");
   assert.equal(formatAge(125_000), "2m 5s");
