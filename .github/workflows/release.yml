@@ -30,14 +30,15 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # tags and history for release notes
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
+          package-manager-cache: false # a publishing job keeps no dependency cache that could be poisoned
 
       # Trusted Publishing needs npm 11.5.1 or later.
       - run: npm install -g npm@latest
