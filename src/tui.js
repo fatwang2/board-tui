@@ -6,13 +6,13 @@ import { classifyInstallFailure, manualInstallCommand, missingPackages, npmGloba
 import { RELOAD_EXIT_CODE, writeHandoff } from "./reload.js";
 import { blockIds, schemaRegistry } from "./blocks.js";
 import {
-  cells,
   offersVercelLogin,
   palette,
   renderDashboard,
   renderModalOverlay,
   renderSetupScreen,
   renderThreadScreen,
+  screenFrame,
 } from "./format.js";
 import {
   TASK_FILTERS,
@@ -44,9 +44,7 @@ function createScreen() {
       stdin.resume();
     },
     draw(lines) {
-      const w = stdout.columns || 120;
-      const body = lines.map((line) => (cells(line) < w ? line + "\x1b[K" : line)).join("\r\n");
-      out("\x1b[H" + body + "\x1b[J");
+      out(screenFrame(lines, stdout.columns || 120, stdout.rows || 32));
     },
     stop() {
       if (!open) return;

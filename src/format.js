@@ -157,6 +157,17 @@ export function spread(left, right, width) {
   return padEnd(clip(left, width - rightW - 1), width - rightW) + right;
 }
 
+/**
+ * What to write to redraw a `width` × `height` screen with `lines`, from its top left corner. A
+ * line short of the edge clears the rest of its row, and rows below the last line are cleared from
+ * the start of the next row: right after a line that fills its row the cursor still sits on that
+ * row's last cell, so clearing from there would erase the bottom right corner.
+ */
+export function screenFrame(lines, width, height) {
+  const body = lines.map((line) => (cells(line) < width ? line + "\x1b[K" : line)).join("\r\n");
+  return "\x1b[H" + body + (lines.length < height ? "\r\n\x1b[J" : "");
+}
+
 /** Wrap plain text into lines of at most `width` cells (handles CJK without spaces too). */
 export function wrap(text, width) {
   if (width <= 0) return [];
