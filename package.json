@@ -1,7 +1,7 @@
 {
   "name": "board-tui",
   "version": "0.1.3",
-  "description": "Terminal UI for Vercel Board — works in any terminal, with optional Rex integration",
+  "description": "Terminal UI for Vercel Board built with vercel-labs/tui — with live streaming, MCP support, and optional Rex integration",
   "type": "module",
   "license": "MIT",
   "author": "fatwang2",
@@ -20,7 +20,8 @@
     "tui",
     "terminal",
     "rex",
-    "agents"
+    "agents",
+    "mcp"
   ],
   "bin": {
     "board-tui": "bin/board-tui.js"
@@ -33,9 +34,12 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.0.0"
   },
   "scripts": {
     "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "tui": "0.2.1"
   }
 }

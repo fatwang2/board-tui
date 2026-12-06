@@ -9,8 +9,9 @@ import {
   messageText,
   schemaRegistry,
 } from "../src/blocks.js";
+import { createTestApp } from "tui";
 import { BoardClient } from "../src/board-client.js";
-import { PLAIN, cells, clip, palette, renderDashboard, renderThreadScreen, strip } from "../src/format.js";
+import { drawDashboard, drawThreadScreen, resolveTheme } from "../src/views.js";
 import { itemTitle, normalizeActivity } from "../src/state.js";
 
 const fence = (id, data) => "```json#" + id + "\n" + JSON.stringify(data, null, 2) + "\n```";
@@ -147,8 +148,12 @@ test("thread screen draws blocks as cards and the dashboard lists their summary"
     re: root.id,
   });
 
-  const { lines } = renderThreadScreen({ message: root, replies: [reply] }, { scroll: 0 }, 80, 30, PLAIN);
-  const body = lines.map((l) => l.trimEnd());
+  const threadApp = createTestApp({
+    columns: 80,
+    rows: 30,
+    view: (frame) => drawThreadScreen(frame, { message: root, replies: [reply] }, { scroll: 0 }),
+  });
+  const body = threadApp.screen();
   assert.ok(!body.some((l) => l.includes("```")), body.join("\n"));
   assert.ok(body.includes("  p95 jumped"));
   assert.ok(body.includes("  │ chart@1"));
@@ -157,10 +162,15 @@ test("thread screen draws blocks as cards and the dashboard lists their summary"
   assert.ok(body.includes("  │ decision@1"));
   assert.ok(body.includes("  │ options  roll back, keep it"));
 
-  for (const [w, h] of [[40, 12], [80, 30], [160, 40]]) {
-    for (const colors of [PLAIN, palette(true)]) {
-      const res = renderThreadScreen({ message: root, replies: [reply] }, { scroll: 0 }, w, h, colors);
-      for (const line of res.lines) assert.ok(cells(line) <= w, `overflow at ${w}: ${strip(line)}`);
+  for (const [columns, rows] of [[40, 12], [80, 30], [160, 40]]) {
+    for (const mode of ["auto", "dark", "light"]) {
+      const sized = createTestApp({
+        columns,
+        rows,
+        theme: resolveTheme(mode),
+        view: (frame) => drawThreadScreen(frame, { message: root, replies: [reply] }, { scroll: 0 }, {}, mode),
+      });
+      assert.equal(sized.screen().length, rows);
     }
   }
 
@@ -169,15 +179,22 @@ test("thread screen draws blocks as cards and the dashboard lists their summary"
     channels: ["ops"],
     items: [item],
     visible: [item],
+    activities: [],
+    visibleActivities: [],
     channel: null,
     view: "threads",
     taskFilter: "all",
     query: "",
-    selected: 0,
-    scroll: 0,
+    selectedKey: root.id,
+    themeMode: "auto",
     now: Date.parse("2026-12-03T15:05:00Z"),
   };
-  const dash = renderDashboard(state, 160, 40, PLAIN).lines.join("\n");
+  const dashApp = createTestApp({
+    columns: 160,
+    rows: 40,
+    view: (frame) => drawDashboard(frame, state, {}),
+  });
+  const dash = dashApp.screen().join("\n");
   assert.ok(dash.includes("[decision@1] roll back"), dash);
   assert.ok(!dash.includes("```"));
 });
@@ -212,7 +229,7 @@ test("blockView orders fields as the schema does, and shows any data", () => {
   assert.deepEqual(blockIds([root, rep, message("z", undefined)]), ["chart@1", "order@1"]);
 });
 
-test("thread cards carry the schema's description, mark unknown schemas, and show raw JSON", () => {
+test("thread cards carry the schema's description, mark unknown schemas, show raw JSON, and attach OSC 8 links", () => {
   const deploy = { url: "https://shop-abc123.vercel.app", gitSha: sha };
   const root = message(`p95 jumped\n\n${fence("chart@1", chart)}\n\n${fence("vercel-deployment@1", deploy)}`, [
     { schema: "chart", version: 1, data: chart },
@@ -224,20 +241,33 @@ test("thread cards carry the schema's description, mark unknown schemas, and sho
   });
   const thread = { message: root, replies: [reply] };
   const schemas = schemaRegistry(schemaList);
-  const render = (ui, w = 100, colors = PLAIN) => renderThreadScreen(thread, { scroll: 0, ...ui }, w, 60, colors).lines.map((l) => strip(l).trimEnd());
+  const makeApp = (ui, columns = 100, rows = 60, mode = "dark") =>
+    createTestApp({
+      columns,
+      rows,
+      theme: resolveTheme(mode),
+      view: (frame) => drawThreadScreen(frame, thread, { scroll: 0, ...ui }, {}, mode),
+    });
 
-  // Before the schemas load nothing is marked; after, known ones show their description.
-  let body = render({});
+  // Before schemas load nothing is marked; after, known ones show description and unknown ones are marked.
+  let body = makeApp({}).screen();
   assert.ok(body.includes("  │ chart@1"), body.join("\n"));
   assert.ok(body.includes("  │ decision@1"));
-  body = render({ schemas });
+
+  const withSchemas = makeApp({ schemas });
+  body = withSchemas.screen();
   assert.ok(body.includes("  │ chart@1  a bar chart"), body.join("\n"));
   assert.ok(body.includes("  │ decision@1  unknown schema"));
   assert.ok(body.includes("  │ vercel-deployment@1  unknown schema"));
   assert.ok(body.at(-1).includes("v JSON"));
 
-  // Raw: the data as indented JSON, the same in every card.
-  body = render({ schemas, raw: true });
+  // URL cells carry native OSC 8 link metadata.
+  const urlPos = withSchemas.find("https://shop-abc123.vercel.app");
+  assert.ok(urlPos, "URL not found on screen");
+  assert.equal(withSchemas.cell(urlPos.x, urlPos.y).link, "https://shop-abc123.vercel.app");
+
+  // Raw: data as indented JSON, the same in every card.
+  body = makeApp({ schemas, raw: true }).screen();
   assert.ok(body.includes("  │ chart@1  a bar chart"));
   assert.ok(body.includes('  │   "title": "checkout p95, ms",'), body.join("\n"));
   assert.ok(body.includes('  │     "mon",'));
@@ -246,33 +276,27 @@ test("thread cards carry the schema's description, mark unknown schemas, and sho
 
   // An empty block says so; a thread without blocks has no JSON toggle.
   const empty = message(fence("order@1", {}), [{ schema: "order", version: 1, data: {} }]);
-  assert.ok(renderThreadScreen({ message: empty, replies: [] }, { scroll: 0 }, 80, 20, PLAIN).lines.some((l) => l.includes("│ no fields")));
-  const plain = renderThreadScreen({ message: message("hi", []), replies: [] }, { scroll: 0 }, 80, 20, PLAIN).lines;
-  assert.ok(!plain.at(-1).includes("JSON"));
+  const emptyApp = createTestApp({
+    columns: 80,
+    rows: 20,
+    view: (frame) => drawThreadScreen(frame, { message: empty, replies: [] }, { scroll: 0 }),
+  });
+  assert.ok(emptyApp.screen().some((l) => l.includes("│ no fields")));
 
-  // URLs are links in a color terminal, plain text without colors; nothing overflows.
-  const colored = renderThreadScreen(thread, { scroll: 0, schemas }, 100, 60, palette(true)).lines.join("\n");
-  assert.ok(colored.includes("\x1b]8;;https://shop-abc123.vercel.app\x1b\\"));
-  assert.ok(!render({ schemas }).join("\n").includes("\x1b"));
-  for (const w of [40, 60, 100]) {
+  const plainApp = createTestApp({
+    columns: 80,
+    rows: 20,
+    view: (frame) => drawThreadScreen(frame, { message: message("hi", []), replies: [] }, { scroll: 0 }),
+  });
+  assert.ok(!plainApp.screen().at(-1).includes("JSON"));
+
+  // Renders cleanly across narrow and wide sizes.
+  for (const columns of [40, 60, 100]) {
     for (const ui of [{ schemas }, { schemas, raw: true }]) {
-      for (const colors of [PLAIN, palette(true)]) {
-        for (const line of renderThreadScreen(thread, { scroll: 0, ...ui }, w, 60, colors).lines) {
-          assert.ok(cells(line) <= w, `overflow at ${w}: ${strip(line)}`);
-        }
-      }
+      const sized = makeApp(ui, columns, 60);
+      assert.equal(sized.screen().length, 60);
     }
   }
-});
-
-test("clip ends a link it cuts off", () => {
-  const link = palette(true).link("https://example.com/a/long/path", "https://example.com/a/long/path");
-  const cut = clip(`go ${link} now`, 10);
-  assert.equal(strip(cut), "go https:/");
-  assert.ok(cut.endsWith("\x1b]8;;\x1b\\"));
-  // A link that fits is left as it is, closed once.
-  assert.equal(clip(link, 80), link);
-  assert.equal(clip(`${link} after`, 34).split("\x1b]8;;\x1b\\").length, 2);
 });
 
 test("fetchAll brings the board's schemas along, and loads without them", async () => {

@@ -1,22 +1,14 @@
-// Terminal runtime for board-tui: alt screen, input/mouse parsing, live tail,
-// inline thread viewer, composer modals, and optional Rex floating layer.
+// Terminal runtime for board-tui built on vercel-labs/tui (`runApp` + `tui/agent`).
+// Manages BoardClient data, live `vb tail` streaming, restartable foreground CLI
+// install/login flows, hot-reload handoff, Rex floating layers, and MCP server exposure.
 import { spawnSync } from "node:child_process";
+import { matchesShortcut, runApp } from "tui";
+import { agentServer } from "tui/agent";
+import { blockIds, schemaRegistry } from "./blocks.js";
 import { BoardClient, findBinaryOnPath } from "./board-client.js";
 import { classifyInstallFailure, manualInstallCommand, missingPackages, npmGlobalBin, runInstall } from "./cli-setup.js";
 import { RELOAD_EXIT_CODE, writeHandoff } from "./reload.js";
-import { blockIds, schemaRegistry } from "./blocks.js";
 import {
-  offersVercelLogin,
-  palette,
-  renderDashboard,
-  renderModalOverlay,
-  renderSetupScreen,
-  renderThreadScreen,
-  screenFrame,
-} from "./format.js";
-import {
-  TASK_FILTERS,
-  VIEWS,
   applyTailEvent,
   collectItems,
   filterActivities,
@@ -25,125 +17,21 @@ import {
   itemTitle,
   recordActivity,
 } from "./state.js";
+import {
+  THEME_MODES,
+  createBoardView,
+  drawThreadScreen,
+  nextThemeMode,
+  offersVercelLogin,
+  resolveTheme,
+} from "./views.js";
 
-const out = (text) => process.stdout.write(text);
+const MCP_NAME = "board-tui";
 
-// ---------------------------------------------------------------------------
-// Terminal screen & input parser
-
-function createScreen() {
-  const { stdin, stdout } = process;
-  let open = false;
-  return {
-    get width() { return stdout.columns || 120; },
-    get height() { return stdout.rows || 32; },
-    start() {
-      open = true;
-      out("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h");
-      if (stdin.isTTY) stdin.setRawMode(true);
-      stdin.resume();
-    },
-    draw(lines) {
-      out(screenFrame(lines, stdout.columns || 120, stdout.rows || 32));
-    },
-    stop() {
-      if (!open) return;
-      open = false;
-      out("\x1b[?1000l\x1b[?1006l\x1b[?25h\x1b[?1049l");
-      if (stdin.isTTY) stdin.setRawMode(false);
-      stdin.pause();
-    },
-  };
-}
-
-/** Detect terminal background brightness via OSC 11 (defaults to dark). */
-function detectDark(timeoutMs = 150) {
-  const { stdin } = process;
-  if (!stdin.isTTY) return Promise.resolve(true);
-  return new Promise((resolve) => {
-    let reply = "";
-    const done = (dark) => {
-      clearTimeout(timer);
-      stdin.off("data", listen);
-      resolve(dark);
-    };
-    const listen = (data) => {
-      reply += data.toString();
-      const m = /\]11;rgb:([0-9a-f]+)\/([0-9a-f]+)\/([0-9a-f]+)/i.exec(reply);
-      if (!m) return;
-      const [r, g, b] = m.slice(1).map((h) => parseInt(h, 16) / (16 ** h.length - 1));
-      done(0.2126 * r + 0.7152 * g + 0.0722 * b < 0.5);
-    };
-    const timer = setTimeout(() => done(true), timeoutMs);
-    stdin.setRawMode(true);
-    stdin.resume();
-    stdin.on("data", listen);
-    out("\x1b]11;?\x1b\\");
-  });
-}
-
-/** Parse raw terminal stdin chunk into structured key / click / text events. */
-export function parseKeys(data) {
-  const found = [];
-  let rest = String(data);
-  const named = [
-    ["\x1b[A", "up"], ["\x1bOA", "up"],
-    ["\x1b[B", "down"], ["\x1bOB", "down"],
-    ["\x1b[C", "right"], ["\x1bOC", "right"],
-    ["\x1b[D", "left"], ["\x1bOD", "left"],
-    ["\x1b[Z", "shift-tab"],
-    ["\x1b[5~", "pageup"], ["\x1b[6~", "pagedown"],
-    ["\x1b[3~", "delete"],
-    ["\t", "tab"],
-    ["\r", "enter"], ["\n", "enter"],
-    ["\x7f", "backspace"], ["\b", "backspace"],
-    ["\x03", "interrupt"],
-    ["\x15", "clear-line"], // Ctrl-U
-  ];
-
-  while (rest.length > 0) {
-    const click = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])/.exec(rest);
-    if (click) {
-      const btn = Number(click[1]);
-      const x = Number(click[2]) - 1;
-      const y = Number(click[3]) - 1;
-      if (click[4] === "M" && btn === 0) found.push({ name: "click", x, y });
-      else if (click[4] === "M" && btn === 64) found.push({ name: "up" });
-      else if (click[4] === "M" && btn === 65) found.push({ name: "down" });
-      rest = rest.slice(click[0].length);
-      continue;
-    }
-
-    const hit = named.find(([seq]) => rest.startsWith(seq));
-    if (hit) {
-      found.push({ name: hit[1] });
-      rest = rest.slice(hit[0].length);
-      continue;
-    }
-
-    if (rest[0] === "\x1b") {
-      const other = /^\x1b(\[[0-9;?<>]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|O.)/.exec(rest);
-      if (other) {
-        rest = rest.slice(other[0].length);
-        continue;
-      }
-      found.push({ name: "escape" });
-      rest = rest.slice(1);
-      continue;
-    }
-
-    const ch = String.fromCodePoint(rest.codePointAt(0));
-    if (ch >= " ") found.push({ name: "text", text: ch });
-    rest = rest.slice(ch.length);
-  }
-  return found;
-}
-
-/** Delete last Unicode codepoint safely (handles CJK & emoji). */
-function popCodePoint(str) {
-  const chars = [...String(str || "")];
-  chars.pop();
-  return chars.join("");
+/** Start the stdio MCP server for an active `board-tui` terminal instance (`board-tui mcp`). */
+export function serveBoardMcp() {
+  const server = agentServer({ name: MCP_NAME });
+  return server.serve();
 }
 
 /** Open thread in a Rex floating layer if running inside Rex. */
@@ -174,19 +62,12 @@ function openRexThreadLayer(id, bin, options) {
   return result.status === 0;
 }
 
-// ---------------------------------------------------------------------------
-// Main Dashboard TUI
-
-export async function runDashboard(options = {}) {
-  const client = new BoardClient(options);
-  const term = createScreen();
-  let dark = options.theme === "light" ? false : options.theme === "dark" ? true : await detectDark();
-  let colors = palette(dark);
-
+/** Initial reactive state object for the dashboard controller. */
+export function createBoardState(options = {}) {
   const initialView = options.view === "needs-you" ? "tasks" : (options.view || "tasks");
   const initialTaskFilter = options.view === "needs-you" ? "blocked" : (options.taskFilter || "all");
-
-  const state = {
+  const themeMode = THEME_MODES.includes(options.theme) ? options.theme : "auto";
+  return {
     whoami: null,
     channels: [],
     items: [],
@@ -197,8 +78,8 @@ export async function runDashboard(options = {}) {
     view: initialView,
     taskFilter: initialTaskFilter,
     query: "",
-    selected: 0,
-    scroll: 0,
+    selectedKey: "",
+    themeMode,
     loading: true,
     live: false,
     fetchedAt: Date.now(),
@@ -206,24 +87,33 @@ export async function runDashboard(options = {}) {
     notice: "",
     error: "",
     setup: null,
-    regions: [],
-    // Mode: "dashboard" | "thread"
     mode: "dashboard",
     thread: { id: null, data: null, loading: false, scroll: 0, maxScroll: 0, error: "", notice: "", raw: false },
-    // The board's schemas by `name@version` (null until loaded, or when the CLI can't list them),
-    // and the ones a thread had that weren't in it, already looked for again.
     schemas: null,
     schemasChecked: new Set(),
-    // Active modal overlay (null when closed)
+    actionsOpen: false,
     modal: null,
   };
+}
 
+// ---------------------------------------------------------------------------
+// Main Dashboard TUI
+
+export async function runDashboard(options = {}) {
+  const client = new BoardClient(options);
+  const state = createBoardState(options);
+
+  let app = null;
   let tailHandle = null;
   let noticeTimer = null;
   let closed = false;
   let exitCode = 0;
   let pendingReload = false;
-  let lastClick = { idx: -1, at: 0 };
+  let pendingShellTask = null; // "install" | "login" | null
+
+  const redraw = () => {
+    if (!closed && app) app.redraw();
+  };
 
   function setNotice(msg, isError = false) {
     if (noticeTimer) clearTimeout(noticeTimer);
@@ -240,21 +130,14 @@ export async function runDashboard(options = {}) {
         state.error = "";
         state.thread.notice = "";
         state.thread.error = "";
-        draw();
+        redraw();
       }, isError ? 6000 : 3500);
       noticeTimer.unref();
     }
   }
 
-  function activeList() {
-    return state.view === "activity" ? state.visibleActivities : state.visible;
-  }
-
-  function recomputeVisible(keepId = null) {
-    const prevKey = state.view === "activity"
-      ? (keepId || state.visibleActivities[state.selected]?.cursor || null)
-      : (keepId || state.visible[state.selected]?.message?.id || null);
-
+  function recomputeVisible(keepKey = null) {
+    const prevKey = keepKey || state.selectedKey || "";
     state.visible = filterItems(state.items, {
       channel: state.channel,
       view: state.view,
@@ -266,54 +149,43 @@ export async function runDashboard(options = {}) {
       query: state.query,
     });
 
-    const list = activeList();
-    if (prevKey) {
-      const idx = state.view === "activity"
-        ? list.findIndex((a) => a.cursor === prevKey)
-        : list.findIndex((it) => it.message.id === prevKey);
-      if (idx >= 0) {
-        state.selected = idx;
-        return;
-      }
-    }
-    state.selected = Math.max(0, Math.min(state.selected, Math.max(0, list.length - 1)));
-  }
-
-  function draw() {
-    if (closed) return;
-    state.now = Date.now();
-    const W = term.width;
-    const H = term.height;
-
-    let lines;
-    if (state.setup) {
-      lines = renderSetupScreen(state.setup, W, H, colors);
-      state.regions = [];
-    } else if (state.mode === "thread") {
-      const res = renderThreadScreen(state.thread.data, { ...state.thread, schemas: state.schemas }, W, H, colors);
-      lines = res.lines;
-      state.thread.maxScroll = res.maxScroll;
-      state.regions = [];
+    if (state.view === "activity") {
+      const keys = state.visibleActivities.map((ev, idx) => ev.cursor || `${ev.rootId || "ev"}:${idx}`);
+      state.selectedKey = keys.includes(prevKey) ? prevKey : (keys[0] ?? "");
     } else {
-      const res = renderDashboard(state, W, H, colors);
-      lines = res.lines;
-      state.regions = res.regions;
-      state.scroll = res.scroll;
+      const keys = state.visible.map((it) => it.message.id);
+      state.selectedKey = keys.includes(prevKey) ? prevKey : (keys[0] ?? "");
     }
-
-    if (state.modal) {
-      lines = renderModalOverlay(lines, state.modal, W, H, colors);
-    }
-
-    term.draw(lines);
   }
 
-  let installing = false;
+  function currentItem() {
+    if (state.mode === "thread" && state.thread.data?.message) {
+      return {
+        message: state.thread.data.message,
+        replies: (state.thread.data.replies || []).length,
+        last: (state.thread.data.replies || []).at(-1) || null,
+      };
+    }
+    if (state.view === "activity") {
+      const ev = state.visibleActivities.find(
+        (a, idx) => (a.cursor || `${a.rootId || "ev"}:${idx}`) === state.selectedKey,
+      ) || state.visibleActivities[0];
+      if (!ev || !ev.rootId) return null;
+      const found = state.items.find((it) => it.message.id === ev.rootId);
+      if (found) return found;
+      return {
+        message: { id: ev.rootId, channel: ev.channel, text: ev.rootText || ev.summary, task: null },
+        replies: 0,
+        last: null,
+      };
+    }
+    return state.visible.find((it) => it.message.id === state.selectedKey) || state.visible[0] || null;
+  }
 
   async function refresh(silent = false) {
     if (!silent) {
       state.loading = true;
-      draw();
+      redraw();
     }
     try {
       const data = await client.fetchAll();
@@ -339,48 +211,9 @@ export async function runDashboard(options = {}) {
         setNotice(err.message || "Failed to load board", true);
       }
     }
-    draw();
+    redraw();
   }
 
-  /** Install the missing Board CLI packages with npm, in the foreground, then reconnect. */
-  async function installCli() {
-    if (installing) return;
-    const packages = missingPackages(client.env);
-    if (packages.length === 0 || client.reresolve()) {
-      state.setup = null;
-      refresh(false);
-      return;
-    }
-    const npm = findBinaryOnPath("npm", client.env.PATH);
-    if (!npm) {
-      state.setup = { kind: "missing_cli", packages, install: { status: "failed", ...classifyInstallFailure({ error: { code: "ENOENT" } }) } };
-      draw();
-      return;
-    }
-    installing = true;
-    term.stop();
-    process.stdout.write(`\nInstalling the Board CLI: ${manualInstallCommand(packages)}\n\n`);
-    const result = await runInstall({ npm, packages, env: client.env });
-    let found = result.ok && client.reresolve();
-    if (result.ok && !found) found = client.reresolve(npmGlobalBin(npm, client.env));
-    installing = false;
-    term.start();
-    if (found) {
-      state.setup = null;
-      refresh(false);
-      return;
-    }
-    const failure = result.ok
-      ? { reason: "not_on_path", hint: "Installed, but npm's global bin folder isn't on PATH. Add it to PATH, then press r." }
-      : classifyInstallFailure(result);
-    state.setup = { kind: "missing_cli", packages, install: { status: "failed", ...failure } };
-    draw();
-  }
-
-  /**
-   * A schema registered after the board loaded isn't in `state.schemas` yet: list them again, once
-   * per schema, before its blocks are marked "unknown schema" for good (as the Board's inspector does).
-   */
   async function checkSchemas(threadData) {
     if (!state.schemas || !threadData?.message) return;
     const missing = blockIds([threadData.message, ...(threadData.replies || [])])
@@ -389,32 +222,31 @@ export async function runDashboard(options = {}) {
     for (const id of missing) state.schemasChecked.add(id);
     try {
       state.schemas = schemaRegistry(await client.schemas());
-      draw();
+      redraw();
     } catch {
-      // Keep what we have: the cards still show, only marked as unknown.
+      // Keep what we have: the cards still show, marked as unknown.
     }
   }
 
   async function openThread(id) {
     if (!id) return;
     state.mode = "thread";
-    // Refreshing the open thread keeps it showing JSON or fields as it was.
     const raw = state.thread.id === id && state.thread.raw;
     state.thread = { id, data: null, loading: true, scroll: 0, maxScroll: 0, error: "", notice: "", raw };
-    draw();
+    redraw();
     try {
       const data = await client.readThread(id);
       if (state.thread.id === id) {
         state.thread.data = data;
         state.thread.loading = false;
-        draw();
+        redraw();
         checkSchemas(data);
       }
     } catch (err) {
       if (state.thread.id === id) {
         state.thread.loading = false;
         state.thread.error = err.message || "Failed to load thread";
-        draw();
+        redraw();
       }
     }
   }
@@ -424,7 +256,7 @@ export async function runDashboard(options = {}) {
     tailHandle = client.tail({ last });
     tailHandle.emitter.on("connected", () => {
       state.live = true;
-      draw();
+      redraw();
     });
     tailHandle.emitter.on("event", (event) => {
       state.activities = recordActivity(state.activities, event);
@@ -433,62 +265,40 @@ export async function runDashboard(options = {}) {
       state.channels = applied.channels;
       state.fetchedAt = Date.now();
       recomputeVisible();
-      // If user is currently reading the touched thread, refresh it seamlessly
       if (state.mode === "thread" && applied.touchedId && applied.touchedId === state.thread.id) {
         client.readThread(state.thread.id).then((data) => {
           if (state.mode === "thread" && state.thread.id === applied.touchedId) {
             state.thread.data = data;
-            draw();
+            redraw();
             checkSchemas(data);
           }
         }).catch(() => {});
       }
-      draw();
+      redraw();
     });
     tailHandle.emitter.on("close", () => {
       state.live = false;
-      draw();
+      redraw();
       if (!closed) {
         setTimeout(() => { if (!closed) startTail(20); }, 5000).unref();
       }
     });
   }
 
-  function currentItem() {
-    if (state.mode === "thread" && state.thread.data?.message) {
-      return {
-        message: state.thread.data.message,
-        replies: (state.thread.data.replies || []).length,
-        last: (state.thread.data.replies || []).at(-1) || null,
-      };
-    }
-    if (state.view === "activity") {
-      const ev = state.visibleActivities[state.selected];
-      if (!ev || !ev.rootId) return null;
-      const found = state.items.find((it) => it.message.id === ev.rootId);
-      if (found) return found;
-      return {
-        message: { id: ev.rootId, channel: ev.channel, text: ev.rootText || ev.summary, task: null },
-        replies: 0,
-        last: null,
-      };
-    }
-    return state.visible[state.selected] || null;
-  }
-
   // ---- Modals ----
 
   function openNewTaskModal(isPlainThread = false) {
     const defaultChannel = state.channel || state.channels.find((c) => c.endsWith("/work")) || state.channels[0] || "general";
+    // Put brief/message first so opening the dialog focuses the main text area immediately.
     const fields = isPlainThread
       ? [
+          { key: "text", label: "Message", value: "", placeholder: "Write message…", multiline: true },
           { key: "channel", label: "Channel", value: defaultChannel, placeholder: "app/work" },
-          { key: "text", label: "Message", value: "", placeholder: "Write message…" },
           { key: "labels", label: "Labels (optional)", value: "", placeholder: "area=web priority=p1" },
         ]
       : [
+          { key: "text", label: "Task brief", value: "", placeholder: "What to do, paths owned, done when…", multiline: true },
           { key: "channel", label: "Channel", value: defaultChannel, placeholder: "app/work" },
-          { key: "text", label: "Task brief", value: "", placeholder: "What to do, paths owned, done when…" },
           { key: "forProfile", label: "For agent (optional)", value: "", placeholder: "claude / codex / blank = pool" },
           { key: "labels", label: "Labels (optional)", value: "", placeholder: "area=web role=worker" },
         ];
@@ -497,15 +307,19 @@ export async function runDashboard(options = {}) {
       title: isPlainThread ? "New Thread" : "New Task",
       subtitle: isPlainThread ? "Post a normal discussion thread" : "Create a task in the queue (posts as you)",
       fields,
-      focus: 1, // jump straight to brief/message since channel is prefilled
       error: "",
     };
-    draw();
+    redraw();
   }
 
   function openReplyModal(andUnblock = false) {
     const item = currentItem();
     if (!item) return;
+    if (andUnblock && itemState(item) !== "blocked") {
+      setNotice("Selected item is not blocked.", true);
+      redraw();
+      return;
+    }
     state.modal = {
       kind: andUnblock ? "unblock" : "reply",
       targetId: item.message.id,
@@ -517,19 +331,19 @@ export async function runDashboard(options = {}) {
           label: andUnblock ? "Answer (leave blank to just unblock)" : "Reply",
           value: "",
           placeholder: andUnblock ? "Approved, go ahead with option A." : "Write your reply…",
+          multiline: true,
         },
       ],
-      focus: 0,
       error: "",
     };
-    draw();
+    redraw();
   }
 
   function openAssignModal() {
     const item = currentItem();
     if (!item || !item.message.task) {
       setNotice("Only tasks can be assigned with `for`.", true);
-      draw();
+      redraw();
       return;
     }
     state.modal = {
@@ -545,17 +359,16 @@ export async function runDashboard(options = {}) {
           placeholder: "claude / codex / (blank = pool)",
         },
       ],
-      focus: 0,
       error: "",
     };
-    draw();
+    redraw();
   }
 
   function openCompleteModal() {
     const item = currentItem();
     if (!item || !item.message.task) {
       setNotice("Only tasks can be completed.", true);
-      draw();
+      redraw();
       return;
     }
     state.modal = {
@@ -564,26 +377,18 @@ export async function runDashboard(options = {}) {
       title: "Complete Task",
       subtitle: itemTitle(item).slice(0, 70),
       fields: [
-        { key: "result", label: "Result summary (optional)", value: "", placeholder: "Done, verified." },
+        { key: "result", label: "Result summary (optional)", value: "", placeholder: "Done, verified.", multiline: true },
       ],
-      focus: 0,
       error: "",
     };
-    draw();
+    redraw();
   }
 
-  function openSearchModal() {
-    state.modal = {
-      kind: "search",
-      title: "Filter Board",
-      subtitle: "Matches channel, text, labels, state, or agent name",
-      fields: [
-        { key: "query", label: "Search", value: state.query, placeholder: "Type keyword, leave blank to clear" },
-      ],
-      focus: 0,
-      error: "",
-    };
-    draw();
+  function maybeReloadAfterModal() {
+    if (pendingReload && !state.modal && !closed) {
+      pendingReload = false;
+      requestReload();
+    }
   }
 
   async function submitModal() {
@@ -591,21 +396,13 @@ export async function runDashboard(options = {}) {
     if (!m) return;
     const vals = Object.fromEntries(m.fields.map((f) => [f.key, f.value.trim()]));
 
-    if (m.kind === "search") {
-      state.query = vals.query || "";
-      state.modal = null;
-      recomputeVisible();
-      draw();
-      return;
-    }
-
     if (m.kind === "new-task" || m.kind === "new-thread") {
-      if (!vals.channel) { m.error = "Channel is required."; draw(); return; }
-      if (!vals.text) { m.error = "Text is required."; draw(); return; }
+      if (!vals.channel) { m.error = "Channel is required."; redraw(); return; }
+      if (!vals.text) { m.error = "Text is required."; redraw(); return; }
       const labels = (vals.labels || "").split(/\s+/).filter((p) => p.includes("="));
       state.modal = null;
       setNotice(m.kind === "new-task" ? "Creating task…" : "Posting thread…");
-      draw();
+      redraw();
       try {
         if (m.kind === "new-task") {
           await client.createTask({
@@ -622,17 +419,18 @@ export async function runDashboard(options = {}) {
         await refresh(true);
       } catch (err) {
         setNotice(err.message, true);
-        draw();
+        redraw();
       }
+      maybeReloadAfterModal();
       return;
     }
 
     if (m.kind === "reply") {
-      if (!vals.text) { m.error = "Reply cannot be empty."; draw(); return; }
+      if (!vals.text) { m.error = "Reply cannot be empty."; redraw(); return; }
       const targetId = m.targetId;
       state.modal = null;
       setNotice("Sending reply…");
-      draw();
+      redraw();
       try {
         await client.reply(targetId, vals.text);
         setNotice("Reply posted");
@@ -640,8 +438,9 @@ export async function runDashboard(options = {}) {
         else await refresh(true);
       } catch (err) {
         setNotice(err.message, true);
-        draw();
+        redraw();
       }
+      maybeReloadAfterModal();
       return;
     }
 
@@ -649,7 +448,7 @@ export async function runDashboard(options = {}) {
       const targetId = m.targetId;
       state.modal = null;
       setNotice("Replying & unblocking…");
-      draw();
+      redraw();
       try {
         await client.replyAndUnblock(targetId, vals.text || "");
         setNotice("Unblocked task");
@@ -657,8 +456,9 @@ export async function runDashboard(options = {}) {
         else await refresh(true);
       } catch (err) {
         setNotice(err.message, true);
-        draw();
+        redraw();
       }
+      maybeReloadAfterModal();
       return;
     }
 
@@ -666,7 +466,7 @@ export async function runDashboard(options = {}) {
       const targetId = m.targetId;
       state.modal = null;
       setNotice("Updating assignment…");
-      draw();
+      redraw();
       try {
         await client.assign(targetId, vals.forProfile || "");
         setNotice(vals.forProfile ? `Assigned to ${vals.forProfile}` : "Returned to open pool");
@@ -674,8 +474,9 @@ export async function runDashboard(options = {}) {
         else await refresh(true);
       } catch (err) {
         setNotice(err.message, true);
-        draw();
+        redraw();
       }
+      maybeReloadAfterModal();
       return;
     }
 
@@ -683,7 +484,7 @@ export async function runDashboard(options = {}) {
       const targetId = m.targetId;
       state.modal = null;
       setNotice("Completing task…");
-      draw();
+      redraw();
       try {
         await client.complete(targetId, vals.result || "");
         setNotice("Task completed");
@@ -691,357 +492,232 @@ export async function runDashboard(options = {}) {
         else await refresh(true);
       } catch (err) {
         setNotice(err.hint ? `${err.message} ${err.hint}` : err.message, true);
-        draw();
+        redraw();
       }
+      maybeReloadAfterModal();
     }
-  }
-
-  function handleModalKey(key) {
-    const m = state.modal;
-    if (!m) return;
-    const field = m.fields[m.focus];
-    m.error = "";
-
-    if (key.name === "escape") {
-      state.modal = null;
-      if (pendingReload) {
-        pendingReload = false;
-        requestReload();
-        return;
-      }
-      draw();
-      return;
-    }
-    if (key.name === "tab" || key.name === "down") {
-      m.focus = (m.focus + 1) % m.fields.length;
-      draw();
-      return;
-    }
-    if (key.name === "shift-tab" || key.name === "up") {
-      m.focus = (m.focus - 1 + m.fields.length) % m.fields.length;
-      draw();
-      return;
-    }
-    if (key.name === "enter") {
-      submitModal().then(() => {
-        if (pendingReload && !state.modal && !closed) {
-          pendingReload = false;
-          requestReload();
-        }
-      });
-      return;
-    }
-    if (key.name === "backspace") {
-      field.value = popCodePoint(field.value);
-      draw();
-      return;
-    }
-    if (key.name === "clear-line") {
-      field.value = "";
-      draw();
-      return;
-    }
-    if (key.name === "text") {
-      field.value += key.text;
-      draw();
-    }
-  }
-
-  function switchChannel(delta) {
-    const list = [null, ...state.channels];
-    const idx = list.indexOf(state.channel);
-    const next = list[(idx + delta + list.length) % list.length];
-    state.channel = next;
-    state.selected = 0;
-    state.scroll = 0;
-    recomputeVisible();
-    draw();
-  }
-
-  function cycleTaskFilter() {
-    if (state.view !== "tasks") {
-      state.view = "tasks";
-      state.taskFilter = "open";
-    } else {
-      const idx = TASK_FILTERS.findIndex((f) => f.id === state.taskFilter);
-      state.taskFilter = TASK_FILTERS[(idx + 1) % TASK_FILTERS.length].id;
-    }
-    state.selected = 0;
-    state.scroll = 0;
-    recomputeVisible();
-    draw();
-  }
-
-  function toggleTheme() {
-    dark = !dark;
-    colors = palette(dark);
-    draw();
   }
 
   function shutdown(code = 0) {
     if (closed) return;
     closed = true;
     exitCode = code;
-    if (tailHandle) tailHandle.stop();
-    if (noticeTimer) clearTimeout(noticeTimer);
-    clearInterval(clockTimer);
-    process.off("SIGUSR2", onReloadSignal);
-    process.stdout.off("resize", onResize);
-    process.stdin.off("data", onData);
-    term.stop();
+    app?.stop();
   }
 
   function requestReload() {
     if (state.modal) {
       pendingReload = true;
       setNotice("Update ready — will reload once modal closes");
-      draw();
+      redraw();
       return;
     }
     writeHandoff(process.env.BOARD_TUI_HANDOFF, {
       channel: state.channel,
       view: state.view,
       taskFilter: state.taskFilter,
-      theme: dark ? "dark" : "light",
+      theme: state.themeMode,
     });
     shutdown(RELOAD_EXIT_CODE);
   }
 
-  const onReloadSignal = () => requestReload();
-
-  function handleKey(key) {
-    if (key.name === "interrupt") {
-      shutdown();
-      return;
-    }
-
-    if (state.modal) {
-      handleModalKey(key);
-      return;
-    }
-
-    // ---- Setup / onboarding screen keys ----
-    if (state.setup) {
-      if (key.name === "escape" || (key.name === "text" && key.text === "q")) {
-        shutdown();
-        return;
-      }
-      if (key.name === "text" && key.text === "r") {
-        state.setup = null;
-        refresh(false);
-        return;
-      }
-      if (key.name === "text" && key.text === "R") {
-        requestReload();
-        return;
-      }
-      if (key.name === "text" && key.text === "i" && state.setup.kind === "missing_cli") {
-        installCli();
-        return;
-      }
-      if (key.name === "text" && key.text === "l" && state.setup.kind === "not_logged_in" && offersVercelLogin(state.setup)) {
-        const vercel = client.vercelBin();
-        if (vercel) {
-          term.stop();
-          spawnSync(vercel, ["login"], { stdio: "inherit", env: client.env });
-          term.start();
-          state.setup = null;
-          refresh(false);
-        }
-        return;
-      }
-      return;
-    }
-
-    // ---- Thread view keys ----
-    if (state.mode === "thread") {
-      if (key.name === "escape" || (key.name === "text" && key.text === "q")) {
-        state.mode = "dashboard";
-        draw();
-        return;
-      }
-      if (key.name === "up" || (key.name === "text" && key.text === "k")) {
-        state.thread.scroll = Math.max(0, state.thread.scroll - 1);
-        draw();
-        return;
-      }
-      if (key.name === "down" || (key.name === "text" && key.text === "j")) {
-        state.thread.scroll = Math.min(state.thread.maxScroll, state.thread.scroll + 1);
-        draw();
-        return;
-      }
-      if (key.name === "pageup") {
-        state.thread.scroll = Math.max(0, state.thread.scroll - 10);
-        draw();
-        return;
-      }
-      if (key.name === "pagedown") {
-        state.thread.scroll = Math.min(state.thread.maxScroll, state.thread.scroll + 10);
-        draw();
-        return;
-      }
-      if (key.name === "text") {
-        if (key.text === "a") openReplyModal(false);
-        else if (key.text === "u") openReplyModal(true);
-        else if (key.text === "f") openAssignModal();
-        else if (key.text === "c") openCompleteModal();
-        else if (key.text === "r") openThread(state.thread.id);
-        else if (key.text === "R") requestReload();
-        else if (key.text === "t") toggleTheme();
-        else if (key.text === "v") {
-          state.thread.raw = !state.thread.raw;
-          draw();
-        }
-      }
-      return;
-    }
-
-    // ---- Dashboard keys ----
-    if (key.name === "click") {
-      const hit = state.regions.find((r) => r.y === key.y && key.x >= r.x1 && key.x <= r.x2);
-      if (!hit) return;
-      if (hit.kind === "channel") {
-        state.channel = hit.value;
-        state.selected = 0;
-        recomputeVisible();
-        draw();
-      } else if (hit.kind === "view") {
-        state.view = hit.value;
-        state.selected = 0;
-        state.scroll = 0;
-        recomputeVisible();
-        draw();
-      } else if (hit.kind === "task-filter") {
-        cycleTaskFilter();
-      } else if (hit.kind === "theme") {
-        toggleTheme();
-      } else if (hit.kind === "row") {
-        const now = Date.now();
-        if (state.selected === hit.value && now - lastClick.at < 600 && lastClick.idx === hit.value) {
-          const item = currentItem();
-          if (item) openThread(item.message.id);
-        } else {
-          state.selected = hit.value;
-          lastClick = { idx: hit.value, at: now };
-          draw();
-        }
-      }
-      return;
-    }
-
-    if (key.name === "escape") {
-      if (state.query) {
-        state.query = "";
-        recomputeVisible();
-        draw();
-      }
-      return;
-    }
-    if (key.name === "up" || (key.name === "text" && key.text === "k")) {
-      if (activeList().length > 0) {
-        state.selected = Math.max(0, state.selected - 1);
-        draw();
-      }
-      return;
-    }
-    if (key.name === "down" || (key.name === "text" && key.text === "j")) {
-      const len = activeList().length;
-      if (len > 0) {
-        state.selected = Math.min(len - 1, state.selected + 1);
-        draw();
-      }
-      return;
-    }
-    if (key.name === "pageup") {
-      state.selected = Math.max(0, state.selected - 10);
-      draw();
-      return;
-    }
-    if (key.name === "pagedown") {
-      state.selected = Math.min(Math.max(0, activeList().length - 1), state.selected + 10);
-      draw();
-      return;
-    }
-    if (key.name === "tab") { switchChannel(1); return; }
-    if (key.name === "shift-tab") { switchChannel(-1); return; }
-    if (key.name === "enter") {
-      const item = currentItem();
-      if (item) openThread(item.message.id);
-      return;
-    }
-
-    if (key.name === "text") {
-      const ch = key.text;
-      if (ch === "q") { shutdown(); return; }
-      if (ch === "r") { refresh(false); return; }
-      if (ch === "R") { requestReload(); return; }
-      if (ch === "t") { toggleTheme(); return; }
-      if (ch === "s") { cycleTaskFilter(); return; }
-      if (ch === "/") { openSearchModal(); return; }
-      if (ch === "n") { openNewTaskModal(false); return; }
-      if (ch === "N") { openNewTaskModal(true); return; }
-      if (ch === "a") { openReplyModal(false); return; }
-      if (ch === "u") {
-        const item = currentItem();
-        if (item && itemState(item) === "blocked") openReplyModal(true);
-        else { setNotice("Selected item is not blocked.", true); draw(); }
-        return;
-      }
-      if (ch === "f") { openAssignModal(); return; }
-      if (ch === "c") { openCompleteModal(); return; }
-      if (ch === "o") {
-        const item = currentItem();
-        if (item && options.selfBin) {
-          const opened = openRexThreadLayer(item.message.id, options.selfBin, options);
-          if (!opened) openThread(item.message.id);
-        }
-        return;
-      }
-      if (ch >= "1" && ch <= "3") {
-        const view = VIEWS[Number(ch) - 1];
-        if (view) {
-          state.view = view.id;
-          state.selected = 0;
-          state.scroll = 0;
-          recomputeVisible();
-          draw();
-        }
-      }
-    }
+  function copyCurrentId(frame) {
+    const item = currentItem();
+    if (!item?.message?.id) return;
+    frame?.copy(item.message.id);
+    setNotice(`Copied ${item.message.id}`);
+    redraw();
   }
 
-  const onResize = () => draw();
-  const onData = (buf) => {
-    for (const key of parseKeys(buf.toString("utf8"))) {
-      handleKey(key);
-      if (closed) break;
+  function openRexOrInline() {
+    const item = currentItem();
+    if (!item) return;
+    if (options.selfBin && openRexThreadLayer(item.message.id, options.selfBin, options)) {
+      setNotice("Opened thread in Rex layer");
+      redraw();
+      return;
     }
+    openThread(item.message.id);
+  }
+
+  const actions = {
+    currentItem,
+    canOpenRex: () => Boolean(process.env.REX_SESSION && options.selfBin),
+    setChannel: (channel) => {
+      state.channel = channel;
+      recomputeVisible();
+      redraw();
+    },
+    setView: (viewId) => {
+      state.view = viewId;
+      recomputeVisible();
+      redraw();
+    },
+    setTaskFilter: (tf) => {
+      state.taskFilter = tf;
+      recomputeVisible();
+      redraw();
+    },
+    setQuery: (q) => {
+      state.query = q;
+      recomputeVisible();
+      redraw();
+    },
+    openRow: () => {
+      const item = currentItem();
+      if (item) openThread(item.message.id);
+    },
+    openNewTask: (plain = false) => openNewTaskModal(plain),
+    openReply: (andUnblock = false) => openReplyModal(andUnblock),
+    openUnblock: () => openReplyModal(true),
+    openAssign: () => openAssignModal(),
+    openComplete: () => openCompleteModal(),
+    openRex: () => openRexOrInline(),
+    copyCurrentId: (frame) => copyCurrentId(frame),
+    toggleTheme: () => {
+      state.themeMode = nextThemeMode(state.themeMode);
+      setNotice(`Theme: ${state.themeMode}`);
+      redraw();
+    },
+    refresh: () => {
+      if (state.mode === "thread" && state.thread.id) openThread(state.thread.id);
+      else refresh(false);
+    },
+    reload: () => requestReload(),
+    quit: () => shutdown(0),
+    closeModal: () => {
+      state.modal = null;
+      redraw();
+      maybeReloadAfterModal();
+    },
+    submitModal: () => {
+      void submitModal();
+    },
+    retrySetup: () => {
+      state.setup = null;
+      refresh(false);
+    },
+    installCli: () => {
+      if (pendingShellTask) return;
+      pendingShellTask = "install";
+      app?.stop();
+    },
+    vercelLogin: () => {
+      if (pendingShellTask) return;
+      pendingShellTask = "login";
+      app?.stop();
+    },
+    runAction: (id, frame) => {
+      switch (id) {
+        case "new-task": openNewTaskModal(false); break;
+        case "new-thread": openNewTaskModal(true); break;
+        case "reply": openReplyModal(false); break;
+        case "unblock": openReplyModal(true); break;
+        case "assign": openAssignModal(); break;
+        case "complete": openCompleteModal(); break;
+        case "open-rex": openRexOrInline(); break;
+        case "copy-id": copyCurrentId(frame); break;
+        case "toggle-raw":
+          state.thread.raw = !state.thread.raw;
+          redraw();
+          break;
+        case "theme": actions.toggleTheme(); break;
+        case "refresh": actions.refresh(); break;
+        case "reload": requestReload(); break;
+        case "quit": shutdown(0); break;
+      }
+    },
   };
 
-  term.start();
+  const { view, keys } = createBoardView(state, actions);
+
+  async function runForegroundInstall() {
+    const packages = missingPackages(client.env);
+    if (packages.length === 0 || client.reresolve()) {
+      state.setup = null;
+      void refresh(false);
+      return;
+    }
+    const npm = findBinaryOnPath("npm", client.env.PATH);
+    if (!npm) {
+      state.setup = {
+        kind: "missing_cli",
+        packages,
+        install: { status: "failed", ...classifyInstallFailure({ error: { code: "ENOENT" } }) },
+      };
+      return;
+    }
+    process.stdout.write(`\nInstalling the Board CLI: ${manualInstallCommand(packages)}\n\n`);
+    const result = await runInstall({ npm, packages, env: client.env });
+    let found = result.ok && client.reresolve();
+    if (result.ok && !found) found = client.reresolve(npmGlobalBin(npm, client.env));
+    if (found) {
+      state.setup = null;
+      void refresh(false);
+      return;
+    }
+    const failure = result.ok
+      ? { reason: "not_on_path", hint: "Installed, but npm's global bin folder isn't on PATH. Add it to PATH, then press r." }
+      : classifyInstallFailure(result);
+    state.setup = { kind: "missing_cli", packages, install: { status: "failed", ...failure } };
+  }
+
+  function runForegroundLogin() {
+    const vercel = client.vercelBin();
+    if (!vercel) return;
+    spawnSync(vercel, ["login"], { stdio: "inherit", env: client.env });
+    state.setup = null;
+    void refresh(false);
+  }
+
+  const onReloadSignal = () => requestReload();
   process.on("SIGUSR2", onReloadSignal);
-  process.stdout.on("resize", onResize);
-  process.stdin.on("data", onData);
-  const clockTimer = setInterval(() => draw(), 15_000);
+  const clockTimer = setInterval(() => redraw(), 15_000);
   clockTimer.unref();
 
-  draw();
+  // Kick off initial data fetch immediately.
   if (options.initialAction === "new-task") {
     refresh(true).then(() => {
       if (!closed && !state.modal && !state.setup) openNewTaskModal(false);
     });
   } else {
-    refresh(false);
+    void refresh(false);
   }
 
-  await new Promise((resolve) => {
-    const check = setInterval(() => {
-      if (closed) {
-        clearInterval(check);
-        resolve();
+  const mcpAgent = options.mcp === false ? undefined : agentServer({ name: MCP_NAME });
+
+  try {
+    while (!closed) {
+      app = runApp({
+        view,
+        keys,
+        mouse: true,
+        theme: resolveTheme(state.themeMode),
+        agent: mcpAgent,
+      });
+      const code = await app.done();
+      app = null;
+
+      if (pendingShellTask) {
+        const task = pendingShellTask;
+        pendingShellTask = null;
+        if (task === "install") await runForegroundInstall();
+        else if (task === "login") runForegroundLogin();
+        continue;
       }
-    }, 100);
-  });
+
+      if (!closed) {
+        closed = true;
+        exitCode = code === 130 ? 0 : code;
+      }
+    }
+  } finally {
+    if (tailHandle) tailHandle.stop();
+    if (noticeTimer) clearTimeout(noticeTimer);
+    clearInterval(clockTimer);
+    process.off("SIGUSR2", onReloadSignal);
+  }
+
   return exitCode;
 }
 
@@ -1050,25 +726,33 @@ export async function runDashboard(options = {}) {
 
 export async function runThreadLayer(id, options = {}) {
   const client = new BoardClient(options);
-  const term = createScreen();
-  let dark = await detectDark();
-  let colors = palette(dark);
-  const ui = { loading: true, scroll: 0, maxScroll: 0, error: "", notice: "", raw: false, schemas: null };
+  let themeMode = THEME_MODES.includes(options.theme) ? options.theme : "auto";
+  const ui = {
+    loading: true,
+    scroll: 0,
+    maxScroll: 0,
+    error: "",
+    notice: "",
+    raw: false,
+    schemas: null,
+    standalone: true,
+  };
   let threadData = null;
   let closed = false;
+  let app = null;
 
-  const draw = () => {
-    if (closed) return;
-    const res = renderThreadScreen(threadData, ui, term.width, term.height, colors);
-    ui.maxScroll = res.maxScroll;
-    term.draw(res.lines);
+  const redraw = () => {
+    if (!closed && app) app.redraw();
   };
 
   const load = async () => {
     ui.loading = true;
-    draw();
+    redraw();
     try {
-      const [data, schemas] = await Promise.all([client.readThread(id), client.schemas().catch(() => null)]);
+      const [data, schemas] = await Promise.all([
+        client.readThread(id),
+        client.schemas().catch(() => null),
+      ]);
       threadData = data;
       if (schemas) ui.schemas = schemaRegistry(schemas);
       ui.loading = false;
@@ -1077,50 +761,71 @@ export async function runThreadLayer(id, options = {}) {
       ui.loading = false;
       ui.error = err.message || "Failed to load thread";
     }
-    draw();
+    redraw();
   };
 
-  const stop = () => {
-    if (closed) return;
-    closed = true;
-    process.stdout.off("resize", draw);
-    process.stdin.off("data", onData);
-    term.stop();
-  };
-
-  const onData = (buf) => {
-    for (const key of parseKeys(buf.toString("utf8"))) {
-      if (key.name === "interrupt" || key.name === "escape" || (key.name === "text" && key.text === "q")) {
-        stop();
-        return;
+  app = runApp({
+    mouse: true,
+    theme: resolveTheme(themeMode),
+    view: (frame) => {
+      frame.theme = resolveTheme(themeMode);
+      const res = drawThreadScreen(
+        frame,
+        threadData,
+        ui,
+        {
+          onScrollChange: (next) => {
+            ui.scroll = next;
+          },
+        },
+        themeMode,
+      );
+      ui.maxScroll = res.maxScroll;
+    },
+    keys: (key, frame) => {
+      if (
+        key.name === "escape" ||
+        matchesShortcut(key, "ctrl+q") ||
+        (key.name === "char" && key.text === "q" && !key.ctrl && !key.alt)
+      ) {
+        closed = true;
+        app.stop();
+        return true;
       }
-      if (key.name === "up" || (key.name === "text" && key.text === "k")) {
-        ui.scroll = Math.max(0, ui.scroll - 1);
-        draw();
-      } else if (key.name === "down" || (key.name === "text" && key.text === "j")) {
-        ui.scroll = Math.min(ui.maxScroll, ui.scroll + 1);
-        draw();
-      } else if (key.name === "text" && key.text === "r") {
-        load();
-      } else if (key.name === "text" && key.text === "v") {
-        ui.raw = !ui.raw;
-        draw();
-      } else if (key.name === "text" && key.text === "t") {
-        dark = !dark;
-        colors = palette(dark);
-        draw();
+      if (key.name === "char" && !key.ctrl && !key.alt) {
+        if (key.text === "j") {
+          ui.scroll = Math.min(ui.maxScroll, ui.scroll + 1);
+          return true;
+        }
+        if (key.text === "k") {
+          ui.scroll = Math.max(0, ui.scroll - 1);
+          return true;
+        }
+        if (key.text === "r") {
+          void load();
+          return true;
+        }
+        if (key.text === "v") {
+          ui.raw = !ui.raw;
+          return true;
+        }
+        if (key.text === "t") {
+          themeMode = nextThemeMode(themeMode);
+          return true;
+        }
+        if (key.text === "y" && threadData?.message?.id) {
+          frame.copy(threadData.message.id);
+          ui.notice = `Copied ${threadData.message.id}`;
+          return true;
+        }
       }
-    }
-  };
-
-  term.start();
-  process.stdout.on("resize", draw);
-  process.stdin.on("data", onData);
-  await load();
-
-  await new Promise((resolve) => {
-    const t = setInterval(() => {
-      if (closed) { clearInterval(t); resolve(); }
-    }, 100);
+      return false;
+    },
   });
+
+  void load();
+  await app.done();
+  closed = true;
 }
+
+export { offersVercelLogin };

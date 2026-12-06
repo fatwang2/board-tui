@@ -14,7 +14,7 @@ import {
   readHandoff,
   shouldAutoWatch,
 } from "../src/reload.js";
-import { runDashboard, runThreadLayer } from "../src/tui.js";
+import { runDashboard, runThreadLayer, serveBoardMcp } from "../src/tui.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const packageRoot = resolve(__dirname, "..");
@@ -26,6 +26,7 @@ function printHelp() {
 
 Usage:
   board-tui [options]                 Open the interactive Board TUI
+  board-tui mcp                       Run MCP server (snapshot/act) for a running board-tui
   board-tui doctor                    Check CLI, Vercel login, and default Board setup
   board-tui thread <id> [options]     Open one thread in full-screen viewer
   board-tui rex install               Register Rex actions in ~/.config/rex/init.lua
@@ -36,7 +37,7 @@ Options:
   --view <view>       Start view: activity | tasks | threads (default: tasks)
   --state <filter>    Initial Tasks state filter: all | open | blocked | ready
   --new-task          Open immediately into the New Task modal
-  --theme <mode>      dark | light (defaults to auto-detect via OSC 11)
+  --theme <mode>      auto | dark | light (default: auto, follows terminal palette)
   --watch             Auto-reload when source files change (default in local dev checkout)
   --no-watch          Disable auto-reload watcher
   --url <url>         Override BOARD_URL (also saved by \`board-tui doctor --save\`)
@@ -178,6 +179,11 @@ async function main() {
   const { command, rest, opts } = parseArgs(rawArgs);
   if (opts.help) { printHelp(); return; }
   if (opts.version) { console.log(pkg.version); return; }
+
+  if (command === "mcp") {
+    serveBoardMcp();
+    return;
+  }
 
   if (command === "doctor") {
     await runDoctor(opts);

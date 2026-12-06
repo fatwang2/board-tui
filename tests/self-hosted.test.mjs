@@ -1,9 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createTestApp } from "tui";
 import { BoardClient, classifySetupError, parseCliError } from "../src/board-client.js";
-import { offersVercelLogin, renderSetupScreen } from "../src/format.js";
+import { drawSetupScreen, offersVercelLogin } from "../src/views.js";
 
-const strip = (s) => s.replace(/\x1b\[[0-9;]*m/g, "");
+function renderSetupText(setup, columns = 100, rows = 30) {
+  const app = createTestApp({
+    columns,
+    rows,
+    view: (frame) => drawSetupScreen(frame, setup),
+  });
+  return app.screen().join("\n");
+}
 
 test("parseCliError keeps the CLI's reason, hint, and next steps", () => {
   const stderr = JSON.stringify({
@@ -38,7 +46,7 @@ test("a self-hosted credential error doesn't offer vercel login", () => {
   const setup = classifySetupError(err);
   assert.equal(setup.kind, "not_logged_in");
   assert.equal(offersVercelLogin(setup), false);
-  const screen = strip(renderSetupScreen(setup, 100, 30).join("\n"));
+  const screen = renderSetupText(setup, 100, 30);
   assert.match(screen, /didn't accept your credentials/);
   assert.match(screen, /BOARD_TOKEN/);
   assert.doesNotMatch(screen, /l Run vercel login/);
@@ -48,7 +56,7 @@ test("a Vercel login error still offers vercel login", () => {
   const err = Object.assign(new Error("You're not logged in to Vercel."), { reason: "login_required", next: ["Log in: vercel login"], vercelLogin: true });
   const setup = classifySetupError(err);
   assert.equal(offersVercelLogin(setup), true);
-  assert.match(strip(renderSetupScreen(setup, 100, 30).join("\n")), /l Run vercel login/);
+  assert.match(renderSetupText(setup, 100, 30), /l Run vercel login/);
   // Plain-text errors from older CLIs keep the old behavior.
   assert.equal(offersVercelLogin(classifySetupError(new Error("Error: not logged in"))), true);
 });

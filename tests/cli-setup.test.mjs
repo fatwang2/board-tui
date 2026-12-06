@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createTestApp } from "tui";
 import { classifyInstallFailure, manualInstallCommand, missingPackages, runInstall } from "../src/cli-setup.js";
-import { renderSetupScreen } from "../src/format.js";
+import { drawSetupScreen } from "../src/views.js";
 
 function binDir(names) {
   const dir = mkdtempSync(join(tmpdir(), "board-tui-bin-"));
@@ -16,7 +17,14 @@ function binDir(names) {
   return dir;
 }
 
-const strip = (s) => s.replace(/\x1b\[[0-9;]*m/g, "");
+function renderSetupText(setup, columns = 100, rows = 30) {
+  const app = createTestApp({
+    columns,
+    rows,
+    view: (frame) => drawSetupScreen(frame, setup),
+  });
+  return app.screen().join("\n");
+}
 
 test("missingPackages lists only what isn't installed", () => {
   // node's own directory is always searched, so these checks only hold where it has neither binary.
@@ -59,16 +67,16 @@ test("runInstall reports success, failure, and a missing npm", async () => {
 });
 
 test("setup screen offers install and shows failures with the manual command", () => {
-  const offer = strip(renderSetupScreen({ kind: "missing_cli", packages: ["@vercel/board"] }, 100, 30).join("\n"));
+  const offer = renderSetupText({ kind: "missing_cli", packages: ["@vercel/board"] }, 100, 30);
   assert.match(offer, /Press i to install/);
   assert.match(offer, /npm install -g @vercel\/board/);
   assert.match(offer, /i Install/);
 
-  const failed = strip(renderSetupScreen({
+  const failed = renderSetupText({
     kind: "missing_cli",
     packages: ["vercel", "@vercel/board"],
     install: { status: "failed", reason: "permission", hint: "npm has no permission" },
-  }, 100, 30).join("\n"));
+  }, 100, 30);
   assert.match(failed, /Install failed \(permission\)/);
   assert.match(failed, /npm install -g vercel @vercel\/board/);
 });
